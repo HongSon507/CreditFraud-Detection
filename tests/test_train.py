@@ -1,0 +1,92 @@
+"""Tests for src.train using small synthetic data."""
+
+from __future__ import annotations
+
+import json
+import pickle
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from src.train import compute_metrics, format_confusion_matrices, load_metadata, run_training
+
+FEATURES = [f"V{i}" for i in range(1, 6)] + ["Amount"]
+TARGET = "Class"
+
+
+def _make_split(n_rows: int, seed: int) -> pd.DataFrame:
+    rng = np.random.default_rng(seed)
+    y = rng.integers(0, 2, size=n_rows)
+    X = rng.normal(size=(n_rows, len(FEATURES))) + y[:, None] * 1.5
+    return pd.DataFrame(X, columns=FEATURES).assign(**{TARGET: y})
+
+
+@pytest.fixture
+def processed_dir(tmp_path: Path) -> Path:
+    for i, (name, n) in enumerate([("train", 400), ("valid", 100), ("test", 100)]):
+        _make_split(n, seed=i).to_csv(tmp_path / f"{name}.csv", index=False)
+    metadata = {"feature_columns": FEATURES, "target_column": TARGET}
+    (tmp_path / "metadata.json").write_text(json.dumps(metadata), encoding="utf-8")
+    return tmp_path
+
+
+def test_run_training_saves_models_and_metrics(processed_dir: Path, tmp_path: Path):
+    output_dir = tmp_path / "models"
+
+    report = run_training(processed_dir, output_dir)
+
+    assert set(report["metrics"]) == {"logistic_regression", "lightgbm"}
+    for by_split in report["metrics"].values():
+        assert set(by_split) == {"valid", "test"}
+        assert by_split["test"]["roc_auc"] > 0.8
+    assert (output_dir / "metrics.json").exists()
+    assert (output_dir / "logistic_regression.pkl").exists()
+    lgb_path = output_dir / "lightgbm.pkl"
+    assert lgb_path.exists()
+    with lgb_path.open("rb") as f:
+        model = pickle.load(f)
+    X_test = pd.read_csv(processed_dir / "test.csv")[FEATURES]
+    assert model.predict_proba(X_test).shape == (len(X_test), 2)
+
+
+def test_format_confusion_matrices_shows_all_cells():
+    cm = {"tn": 1200, "fp": 3, "fn": 7, "tp": 990}
+    report = {"metrics": {"lightgbm": {"test": {"threshold": 0.5, "confusion_matrix": cm}}}}
+
+    text = format_confusion_matrices(report)
+
+    assert "lightgbm | test" in text
+    for value in ("1,200", "3", "7", "990"):
+        assert value in text
+    assert "Bỏ sót gian lận (FN): 7/997" in text
+
+
+def test_compute_metrics_perfect_predictions():
+    y_true = pd.Series([0, 0, 1, 1])
+    scores = np.array([0.1, 0.2, 0.8, 0.9])
+
+    metrics = compute_metrics(y_true, scores)
+
+    assert metrics["roc_auc"] == 1.0
+    assert metrics["recall"] == 1.0
+    assert metrics["confusion_matrix"] == {"tn": 2, "fp": 0, "fn": 0, "tp": 2}
+
+
+def test_missing_metadata_raises(tmp_path: Path):
+    with pytest.raises(FileNotFoundError):
+        load_metadata(tmp_path)
+
+
+def test_missing_feature_column_raises(processed_dir: Path, tmp_path: Path):
+    pd.read_csv(processed_dir / "valid.csv").drop(columns=["V1"]).to_csv(
+        processed_dir / "valid.csv", index=False
+    )
+    with pytest.raises(ValueError, match="thiếu cột"):
+        run_training(processed_dir, tmp_path / "models")
+
+
+def test_invalid_threshold_raises(processed_dir: Path, tmp_path: Path):
+    with pytest.raises(ValueError, match="threshold"):
+        run_training(processed_dir, tmp_path / "models", threshold=1.5)
