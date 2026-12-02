@@ -94,7 +94,12 @@ def normalize_labels(series: pd.Series) -> pd.Series:
 
     normalized_str = series.astype("string").str.strip().str.lower()
     mapped = normalized_str.map(STRING_LABEL_MAP)
-    return pd.to_numeric(mapped, errors="coerce")
+    numeric = pd.to_numeric(mapped, errors="coerce")
+    # With pyarrow installed, pandas uses nullable dtypes here (pd.NA). Convert to
+    # plain float64 so invalid labels are NaN, as documented above.
+    return pd.Series(
+        numeric.to_numpy(dtype="float64", na_value=np.nan), index=series.index, name=series.name
+    )
 
 
 def clean_data(

@@ -9,3 +9,11 @@ data/
 
 
 models/
+
+.claude/
+
+# MLflow tracking local
+mlflow.db
+mlruns/
+mlartifacts/
+mlflow-docker/

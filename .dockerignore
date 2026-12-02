@@ -10,4 +10,11 @@ data/
 models/
 *.csv
 *.pkl
+*.onnx
 *.joblib
+
+# MLflow tracking local
+mlflow.db
+mlruns/
+mlartifacts/
+mlflow-docker/

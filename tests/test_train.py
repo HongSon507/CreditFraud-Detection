@@ -45,10 +45,21 @@ def test_run_training_saves_models_and_metrics(processed_dir: Path, tmp_path: Pa
     assert (output_dir / "logistic_regression.pkl").exists()
     lgb_path = output_dir / "lightgbm.pkl"
     assert lgb_path.exists()
+    onnx_path = output_dir / "fraud_pipeline.onnx"
+    assert onnx_path.exists()
     with lgb_path.open("rb") as f:
         model = pickle.load(f)
     X_test = pd.read_csv(processed_dir / "test.csv")[FEATURES]
-    assert model.predict_proba(X_test).shape == (len(X_test), 2)
+    pkl_probs = model.predict_proba(X_test)
+    assert pkl_probs.shape == (len(X_test), 2)
+
+    import onnxruntime as ort
+
+    sess = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
+    input_name = sess.get_inputs()[0].name
+    proba_name = sess.get_outputs()[1].name
+    onnx_probs = sess.run([proba_name], {input_name: X_test.to_numpy(dtype=np.float32)})[0]
+    assert np.allclose(onnx_probs, pkl_probs, atol=1e-4)
 
 
 def test_format_confusion_matrices_shows_all_cells():

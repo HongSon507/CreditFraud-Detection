@@ -4,9 +4,14 @@ Reads the splits produced by ``src.preprocess`` (train/valid/test CSV and
 metadata.json), trains both models, evaluates them on valid and test, and saves
 the fitted models (.pkl) plus a metrics report.
 
+It also saves ``fraud_pipeline.pkl`` (scaler + LightGBM) for the serving API,
+which takes raw, unscaled features, and logs every run to MLflow.
+
 Usage:
     python -m src.train
     python -m src.train --processed-dir data/processed --output-dir models
+    python -m src.train --no-mlflow
+    mlflow ui --backend-store-uri sqlite:///mlflow.db
 """
 
 from __future__ import annotations
@@ -32,6 +37,9 @@ from sklearn.metrics import (
     recall_score,
     roc_auc_score,
 )
+from sklearn.pipeline import Pipeline
+
+from src.tracking import DEFAULT_EXPERIMENT_NAME, log_training_run, resolve_tracking_uri
 
 logger = logging.getLogger(__name__)
 
@@ -40,6 +48,9 @@ DEFAULT_OUTPUT_DIR = Path("models")
 DEFAULT_THRESHOLD = 0.5
 DEFAULT_SEED = 42
 SPLIT_NAMES = ("train", "valid", "test")
+SERVING_MODEL_NAME = "lightgbm"
+SERVING_PIPELINE_FILE = "fraud_pipeline.onnx"
+SERVING_PICKLE_FILE = "fraud_pipeline.pkl"
 
 LOGISTIC_PARAMS: dict[str, Any] = {
     "max_iter": 1000,
@@ -178,18 +189,72 @@ def evaluate_model(
 # --------------------------------------------------------------------------- #
 # Persistence
 # --------------------------------------------------------------------------- #
+def load_scaler(processed_dir: Path, metadata: dict[str, Any]) -> Any | None:
+    """Load the scaler fitted by preprocessing, or None when scaling was disabled."""
+    artifact = (metadata.get("scaling") or {}).get("scaler_artifact")
+    if not artifact:
+        return None
+    path = processed_dir / Path(artifact).name
+    if not path.exists():
+        raise FileNotFoundError(f"metadata.json trỏ tới scaler {path} nhưng file không tồn tại")
+    with path.open("rb") as f:
+        return pickle.load(f)  # trusted artifact produced by src.preprocess
+
+
+def build_pipeline(scaler: Any | None, model: ClassifierMixin) -> Pipeline | ClassifierMixin:
+    """Wrap fitted scaler + model so callers can pass raw, unscaled features."""
+    if scaler is None:
+        return model
+    return Pipeline([("scaler", scaler), ("model", model)])
+
+
+def _dump_pickle(obj: Any, path: Path) -> str:
+    with path.open("wb") as f:
+        pickle.dump(obj, f, protocol=pickle.HIGHEST_PROTOCOL)
+    return str(path.as_posix())
+
+
+def export_onnx(pipeline: Any, num_features: int, path: Path) -> str:
+    """Export a fitted sklearn Pipeline / LightGBM classifier to ONNX (dense float32 probabilities)."""
+    from onnxmltools.convert.lightgbm.operator_converters.LightGbm import convert_lightgbm
+    from skl2onnx import convert_sklearn, update_registered_converter
+    from skl2onnx.common.data_types import FloatTensorType
+    from skl2onnx.common.shape_calculator import calculate_linear_classifier_output_shapes
+
+    update_registered_converter(
+        lgb.LGBMClassifier,
+        "LightGbmLGBMClassifier",
+        calculate_linear_classifier_output_shapes,
+        convert_lightgbm,
+        options={"nocl": [True, False], "zipmap": [True, False, "columns"]},
+    )
+    onnx_model = convert_sklearn(
+        pipeline,
+        initial_types=[("float_input", FloatTensorType([None, num_features]))],
+        target_opset={"": 17, "ai.onnx.ml": 3},
+        options={lgb.LGBMClassifier: {"zipmap": False}},
+    )
+    path.write_bytes(onnx_model.SerializeToString())
+    return str(path.as_posix())
+
+
 def save_artifacts(
     models: dict[str, ClassifierMixin],
     report: dict[str, Any],
     output_dir: Path,
+    serving_pipeline: Any | None = None,
 ) -> dict[str, str]:
     output_dir.mkdir(parents=True, exist_ok=True)
-    paths = {}
-    for name, model in models.items():
-        path = output_dir / f"{name}.pkl"
-        with path.open("wb") as f:
-            pickle.dump(model, f, protocol=pickle.HIGHEST_PROTOCOL)
-        paths[name] = str(path.as_posix())
+    paths = {name: _dump_pickle(model, output_dir / f"{name}.pkl") for name, model in models.items()}
+    if serving_pipeline is not None:
+        paths["serving_pipeline_pkl"] = _dump_pickle(
+            serving_pipeline, output_dir / SERVING_PICKLE_FILE
+        )
+        paths["serving_pipeline"] = export_onnx(
+            serving_pipeline,
+            len(report["feature_columns"]),
+            output_dir / SERVING_PIPELINE_FILE,
+        )
     report_path = output_dir / "metrics.json"
     report_path.write_text(
         json.dumps({**report, "model_paths": paths}, indent=2, ensure_ascii=False),
@@ -201,16 +266,84 @@ def save_artifacts(
 # --------------------------------------------------------------------------- #
 # Pipeline
 # --------------------------------------------------------------------------- #
+def _build_report(
+    models: dict[str, ClassifierMixin],
+    splits: dict[str, tuple[pd.DataFrame, pd.Series]],
+    metadata: dict[str, Any],
+    processed_dir: Path,
+    threshold: float,
+    seed: int,
+) -> dict[str, Any]:
+    features = list(metadata["feature_columns"])
+    return {
+        "created_at_utc": datetime.now(timezone.utc).isoformat(),
+        "processed_dir": str(processed_dir.as_posix()),
+        "feature_columns": features,
+        "seed": seed,
+        "params": {
+            "logistic_regression": {**LOGISTIC_PARAMS, "seed": seed},
+            "lightgbm": {
+                **LIGHTGBM_PARAMS,
+                "seed": seed,
+                "best_iteration": int(models["lightgbm"].best_iteration_ or 0),
+                "early_stopping_rounds": EARLY_STOPPING_ROUNDS,
+            },
+        },
+        "metrics": {
+            name: evaluate_model(model, splits, threshold) for name, model in models.items()
+        },
+        # Read by the serving API (src.serve) to load and run the model.
+        "serving": {
+            "model_name": SERVING_MODEL_NAME,
+            "format": "onnx",
+            "pipeline_file": SERVING_PIPELINE_FILE,
+            "threshold": threshold,
+            "feature_columns": features,
+            "input": "raw (unscaled) features; the ONNX pipeline applies the scaler",
+        },
+    }
+
+
+def _data_params(
+    metadata: dict[str, Any],
+    splits: dict[str, tuple[pd.DataFrame, pd.Series]],
+    processed_dir: Path,
+    threshold: float,
+) -> dict[str, Any]:
+    """Run-level params logged on the MLflow parent run."""
+    return {
+        "processed_dir": str(processed_dir.as_posix()),
+        "preprocessed_at_utc": metadata.get("created_at_utc", "unknown"),
+        "num_features": len(metadata["feature_columns"]),
+        "scaler_type": (metadata.get("scaling") or {}).get("scaler_type", "none"),
+        "threshold": threshold,
+        **{f"rows_{name}": len(y) for name, (_, y) in splits.items()},
+    }
+
+
+def _raw_example(X: pd.DataFrame, scaler: Any | None) -> pd.DataFrame:
+    """Undo scaling on a few rows so the MLflow input example matches API input."""
+    sample = X.head(5)
+    if scaler is None:
+        return sample
+    return pd.DataFrame(scaler.inverse_transform(sample), columns=sample.columns)
+
+
 def run_training(
     processed_dir: Path = DEFAULT_PROCESSED_DIR,
     output_dir: Path = DEFAULT_OUTPUT_DIR,
     threshold: float = DEFAULT_THRESHOLD,
     seed: int = DEFAULT_SEED,
+    tracking_uri: str | None = None,
+    experiment_name: str = DEFAULT_EXPERIMENT_NAME,
+    artifact_location: str | None = None,
 ) -> dict[str, Any]:
+    """Train, evaluate, save artifacts and (when tracking_uri is set) log to MLflow."""
     if not 0.0 < threshold < 1.0:
         raise ValueError(f"threshold phải nằm trong (0, 1), nhận được {threshold}")
 
     splits, metadata = load_all_splits(processed_dir)
+    scaler = load_scaler(processed_dir, metadata)
     X_train, y_train = splits["train"]
     X_valid, y_valid = splits["valid"]
     logger.info("Đã tải dữ liệu: train=%d, valid=%d, test=%d",
@@ -218,31 +351,28 @@ def run_training(
 
     logger.info("Đang train Logistic Regression (baseline)...")
     logistic = train_logistic(X_train, y_train, seed)
-
     logger.info("Đang train LightGBM...")
     lightgbm_model = train_lightgbm(X_train, y_train, X_valid, y_valid, seed)
 
     models = {"logistic_regression": logistic, "lightgbm": lightgbm_model}
-    report = {
-        "created_at_utc": datetime.now(timezone.utc).isoformat(),
-        "processed_dir": str(processed_dir.as_posix()),
-        "feature_columns": list(metadata["feature_columns"]),
-        "seed": seed,
-        "params": {
-            "logistic_regression": LOGISTIC_PARAMS,
-            "lightgbm": {
-                **LIGHTGBM_PARAMS,
-                "best_iteration": int(lightgbm_model.best_iteration_ or 0),
-                "early_stopping_rounds": EARLY_STOPPING_ROUNDS,
-            },
-        },
-        "metrics": {
-            name: evaluate_model(model, splits, threshold)
-            for name, model in models.items()
-        },
-    }
-    artifacts = save_artifacts(models, report, output_dir)
-    return {**report, "artifacts": artifacts}
+    pipelines = {name: build_pipeline(scaler, model) for name, model in models.items()}
+    report = _build_report(models, splits, metadata, processed_dir, threshold, seed)
+    artifacts = save_artifacts(models, report, output_dir, pipelines[SERVING_MODEL_NAME])
+
+    if tracking_uri is None:
+        return {**report, "artifacts": artifacts}
+
+    mlflow_info = log_training_run(
+        report=report,
+        pipelines=pipelines,
+        X_example_raw=_raw_example(X_valid, scaler),
+        data_params=_data_params(metadata, splits, processed_dir, threshold),
+        artifact_paths=[output_dir / "metrics.json", processed_dir / "metadata.json"],
+        tracking_uri=tracking_uri,
+        experiment_name=experiment_name,
+        artifact_location=artifact_location,
+    )
+    return {**report, "artifacts": artifacts, "mlflow": mlflow_info}
 
 
 def format_summary(report: dict[str, Any]) -> str:
@@ -294,17 +424,44 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--threshold", type=float, default=DEFAULT_THRESHOLD,
                         help="Ngưỡng xác suất để gán nhãn gian lận.")
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED, help="Random seed.")
+    parser.add_argument("--tracking-uri", default=None,
+                        help="MLflow tracking URI. Mặc định: MLFLOW_TRACKING_URI "
+                             "hoặc sqlite:///mlflow.db.")
+    parser.add_argument("--experiment-name", default=DEFAULT_EXPERIMENT_NAME,
+                        help="Tên experiment trong MLflow.")
+    parser.add_argument("--artifact-location", default=None,
+                        help="Nơi lưu artifact khi tạo experiment MLflow mới "
+                             "(đường dẫn hoặc URI). Mặc định do MLflow quyết định.")
+    parser.add_argument("--no-mlflow", action="store_true",
+                        help="Không log run lên MLflow.")
     return parser.parse_args()
 
 
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     args = parse_args()
-    report = run_training(args.processed_dir, args.output_dir, args.threshold, args.seed)
+    tracking_uri = None if args.no_mlflow else resolve_tracking_uri(args.tracking_uri)
+    report = run_training(
+        args.processed_dir,
+        args.output_dir,
+        args.threshold,
+        args.seed,
+        tracking_uri=tracking_uri,
+        experiment_name=args.experiment_name,
+        artifact_location=args.artifact_location,
+    )
     print(format_summary(report))
     print("\nMa trận nhầm lẫn (hàng = nhãn thật, cột = dự đoán):\n")
     print(format_confusion_matrices(report))
     print(f"\nĐã lưu: {report['artifacts']}")
+    if "mlflow" in report:
+        info = report["mlflow"]
+        print(
+            f"\nMLflow: experiment '{info['experiment_name']}', run {info['parent_run_id']}, "
+            f"model '{info['registered_model']}' "
+            f"v{info['runs']['lightgbm']['registered_version']}"
+            f"\nXem: mlflow ui --backend-store-uri {info['tracking_uri']}"
+        )
 
 
 if __name__ == "__main__":
