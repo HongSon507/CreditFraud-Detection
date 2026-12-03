@@ -75,12 +75,12 @@ stages:
       size: 5982
     - path: src/train.py
       hash: md5
-      md5: 078225b54c818914d9122bb956c82808
-      size: 21535
+      md5: ddd28010bc136a51008d846dcab3a655
+      size: 23925
     params:
       params.yaml:
         train:
-          threshold: 0.5
+          threshold: auto
           seed: 42
           early_stopping_rounds: 50
           logistic_regression:
@@ -99,21 +99,21 @@ stages:
     outs:
     - path: models/fraud_pipeline.onnx
       hash: md5
-      md5: e172e972820625e3e2e9fd624b6ee630
+      md5: 5d51da162dc105695ab6b5eb5c3a7800
       size: 984691
     - path: models/fraud_pipeline.pkl
       hash: md5
-      md5: 0de217ccc4109e16a2b2a684744cc6d8
+      md5: 4c969c7a3bb2145cede43c6b2e31400c
       size: 1510837
     - path: models/lightgbm.pkl
       hash: md5
-      md5: 6e46a34386cd0c3e565eaeccbd9cb4d5
+      md5: 38c5943fd0eae50a0ca8c87233b1817a
       size: 1509463
     - path: models/logistic_regression.pkl
       hash: md5
-      md5: aceced8709dc7dfdfa55fd4d96261bed
+      md5: c9850c1ae76a904a3df4fa3f4d89a4a1
       size: 1219
     - path: models/metrics.json
       hash: md5
-      md5: 27a48809f193b8195085c97bc8ad88c4
-      size: 3455
+      md5: e9c28521ab2fd3fcbcea5c05f937375b
+      size: 3524
