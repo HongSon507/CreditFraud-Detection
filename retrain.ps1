@@ -65,12 +65,22 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "dvc add failed." }
 
     if ($Local) {
+        # Snapshot the current production model (champion) before dvc repro overwrites it.
+        $GateArgs = @()
+        if ((Test-Path "models\fraud_pipeline.onnx") -and (Test-Path "models\metrics.json")) {
+            $ChampionDir = Join-Path $env:TEMP "fraud_champion"
+            if (Test-Path $ChampionDir) { Remove-Item -Recurse -Force $ChampionDir }
+            New-Item -ItemType Directory -Force -Path $ChampionDir | Out-Null
+            Copy-Item "models\fraud_pipeline.onnx", "models\metrics.json" -Destination $ChampionDir
+            $GateArgs += @("--champion-dir", $ChampionDir)
+        }
+
         Write-Host "==> Running full DVC pipeline locally (dvc repro) ..."
         & $Dvc repro
         if ($LASTEXITCODE -ne 0) { throw "dvc repro failed." }
 
         Write-Host "==> Evaluating model quality gate (python -m src.gate) ..."
-        & $Python -m src.gate --metrics models/metrics.json --params-file params.yaml
+        & $Python -m src.gate --metrics models/metrics.json --params-file params.yaml @GateArgs
         if ($LASTEXITCODE -ne 0) { throw "Model quality gate failed; aborting push." }
 
         Write-Host "==> Pushing all DVC artifacts to GCS remote ..."

@@ -15,7 +15,7 @@ from src.train import run_training
 @pytest.fixture
 def model_dir(full_processed_dir: Path, tmp_path: Path) -> Path:
     out = tmp_path / "models"
-    run_training(full_processed_dir, out)
+    run_training(full_processed_dir, out, threshold=0.5)
     return out
 
 

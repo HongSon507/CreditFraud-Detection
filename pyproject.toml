@@ -40,6 +40,6 @@ dev = [
 include = ["src*"]
 
 [tool.pytest.ini_options]
-# Cho phép `import tests.*` và `import src.*` khi chạy `pytest` trực tiếp (như trên CI)
+# Make `import tests.*` and `import src.*` work when running bare `pytest` (as on CI)
 pythonpath = ["."]
 testpaths = ["tests"]

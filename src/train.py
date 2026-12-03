@@ -35,6 +35,7 @@ from sklearn.metrics import (
     average_precision_score,
     confusion_matrix,
     f1_score,
+    precision_recall_curve,
     precision_score,
     recall_score,
     roc_auc_score,
@@ -49,6 +50,11 @@ DEFAULT_PROCESSED_DIR = Path("data/processed")
 DEFAULT_OUTPUT_DIR = Path("models")
 DEFAULT_PARAMS_FILE = Path("params.yaml")
 DEFAULT_THRESHOLD = 0.5
+THRESHOLD_AUTO = "auto"
+STRATEGY_AUTO = "max_f1_valid"
+STRATEGY_FIXED = "fixed"
+MIN_AUTO_THRESHOLD = 0.01
+MAX_AUTO_THRESHOLD = 0.99
 DEFAULT_SEED = 42
 SPLIT_NAMES = ("train", "valid", "test")
 SERVING_MODEL_NAME = "lightgbm"
@@ -98,8 +104,8 @@ def load_train_params(
     unknown = sorted(set(train_section) - ALLOWED_TRAIN_KEYS)
     if unknown:
         raise ValueError(
-            f"Khóa không hợp lệ trong mục 'train' của {params_file}: {unknown}. "
-            f"Các khóa được phép: {sorted(ALLOWED_TRAIN_KEYS)}"
+            f"Invalid keys in the 'train' section of {params_file}: {unknown}. "
+            f"Allowed keys: {sorted(ALLOWED_TRAIN_KEYS)}"
         )
     return train_section
 
@@ -216,6 +222,49 @@ def compute_metrics(
     }
 
 
+def find_best_threshold(y_true: pd.Series | np.ndarray, y_score: np.ndarray) -> float:
+    """Return the probability threshold that maximises F1 (clipped to [0.01, 0.99])."""
+    precision, recall, thresholds = precision_recall_curve(y_true, y_score)
+    # The last (precision, recall) point has no threshold: drop it.
+    prec, rec = precision[:-1], recall[:-1]
+    denom = prec + rec
+    f1 = np.divide(2.0 * prec * rec, denom, out=np.zeros_like(denom), where=denom > 0)
+    if f1.size == 0:
+        return DEFAULT_THRESHOLD
+    best = float(thresholds[int(np.argmax(f1))])
+    return float(np.clip(best, MIN_AUTO_THRESHOLD, MAX_AUTO_THRESHOLD))
+
+
+def parse_threshold_setting(value: Any) -> float | str:
+    """Validate a threshold setting: a float in (0, 1) or the string "auto"."""
+    if isinstance(value, str) and value.strip().lower() == THRESHOLD_AUTO:
+        return THRESHOLD_AUTO
+    try:
+        number = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"threshold must be a number in (0, 1) or 'auto', got {value!r}"
+        ) from exc
+    if not 0.0 < number < 1.0:
+        raise ValueError(f"threshold must be in (0, 1), got {number}")
+    return number
+
+
+def resolve_thresholds(
+    models: dict[str, ClassifierMixin],
+    splits: dict[str, tuple[pd.DataFrame, pd.Series]],
+    setting: float | str,
+) -> dict[str, float]:
+    """Per-model decision threshold: fixed value, or max-F1 on that model's valid scores."""
+    if setting != THRESHOLD_AUTO:
+        return {name: float(setting) for name in models}
+    X_valid, y_valid = splits["valid"]
+    return {
+        name: find_best_threshold(y_valid, model.predict_proba(X_valid)[:, 1])
+        for name, model in models.items()
+    }
+
+
 def evaluate_model(
     model: ClassifierMixin,
     splits: dict[str, tuple[pd.DataFrame, pd.Series]],
@@ -313,13 +362,15 @@ def _build_report(
     splits: dict[str, tuple[pd.DataFrame, pd.Series]],
     metadata: dict[str, Any],
     processed_dir: Path,
-    threshold: float,
+    threshold_setting: float | str,
     seed: int,
     logistic_params: dict[str, Any] | None = None,
     lightgbm_params: dict[str, Any] | None = None,
     early_stopping_rounds: int = EARLY_STOPPING_ROUNDS,
 ) -> dict[str, Any]:
     features = list(metadata["feature_columns"])
+    thresholds = resolve_thresholds(models, splits, threshold_setting)
+    strategy = STRATEGY_AUTO if threshold_setting == THRESHOLD_AUTO else STRATEGY_FIXED
     merged_logistic = {**LOGISTIC_PARAMS, **(logistic_params or {})}
     merged_lightgbm = {**LIGHTGBM_PARAMS, **(lightgbm_params or {})}
     return {
@@ -328,23 +379,30 @@ def _build_report(
         "feature_columns": features,
         "seed": seed,
         "params": {
-            "logistic_regression": {**merged_logistic, "seed": seed},
+            "logistic_regression": {
+                **merged_logistic,
+                "seed": seed,
+                "decision_threshold": thresholds["logistic_regression"],
+            },
             "lightgbm": {
                 **merged_lightgbm,
                 "seed": seed,
+                "decision_threshold": thresholds["lightgbm"],
                 "best_iteration": int(models["lightgbm"].best_iteration_ or 0),
                 "early_stopping_rounds": early_stopping_rounds,
             },
         },
         "metrics": {
-            name: evaluate_model(model, splits, threshold) for name, model in models.items()
+            name: evaluate_model(model, splits, thresholds[name])
+            for name, model in models.items()
         },
         # Read by the serving API (src.serve) to load and run the model.
         "serving": {
             "model_name": SERVING_MODEL_NAME,
             "format": "onnx",
             "pipeline_file": SERVING_PIPELINE_FILE,
-            "threshold": threshold,
+            "threshold": thresholds[SERVING_MODEL_NAME],
+            "threshold_strategy": strategy,
             "feature_columns": features,
             "input": "raw (unscaled) features; the ONNX pipeline applies the scaler",
         },
@@ -355,7 +413,7 @@ def _data_params(
     metadata: dict[str, Any],
     splits: dict[str, tuple[pd.DataFrame, pd.Series]],
     processed_dir: Path,
-    threshold: float,
+    threshold_setting: float | str,
 ) -> dict[str, Any]:
     """Run-level params logged on the MLflow parent run."""
     return {
@@ -363,7 +421,7 @@ def _data_params(
         "preprocessed_at_utc": metadata.get("created_at_utc", "unknown"),
         "num_features": len(metadata["feature_columns"]),
         "scaler_type": (metadata.get("scaling") or {}).get("scaler_type", "none"),
-        "threshold": threshold,
+        "threshold": STRATEGY_AUTO if threshold_setting == THRESHOLD_AUTO else threshold_setting,
         **{f"rows_{name}": len(y) for name, (_, y) in splits.items()},
     }
 
@@ -379,7 +437,7 @@ def _raw_example(X: pd.DataFrame, scaler: Any | None) -> pd.DataFrame:
 def run_training(
     processed_dir: Path = DEFAULT_PROCESSED_DIR,
     output_dir: Path = DEFAULT_OUTPUT_DIR,
-    threshold: float | None = None,
+    threshold: float | str | None = None,
     seed: int | None = None,
     tracking_uri: str | None = None,
     experiment_name: str = DEFAULT_EXPERIMENT_NAME,
@@ -393,7 +451,7 @@ def run_training(
     file_params = load_train_params(
         params_file, missing_ok=(params_file == DEFAULT_PARAMS_FILE)
     )
-    resolved_threshold = float(
+    resolved_threshold = parse_threshold_setting(
         threshold if threshold is not None else file_params.get("threshold", DEFAULT_THRESHOLD)
     )
     resolved_seed = int(seed if seed is not None else file_params.get("seed", DEFAULT_SEED))
@@ -404,9 +462,6 @@ def run_training(
     )
     merged_logistic = {**(file_params.get("logistic_regression") or {}), **(logistic_params or {})}
     merged_lightgbm = {**(file_params.get("lightgbm") or {}), **(lightgbm_params or {})}
-
-    if not 0.0 < resolved_threshold < 1.0:
-        raise ValueError(f"threshold must be in (0, 1), got {resolved_threshold}")
 
     splits, metadata = load_all_splits(processed_dir)
     scaler = load_scaler(processed_dir, metadata)
@@ -508,7 +563,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--params-file", type=Path, default=DEFAULT_PARAMS_FILE,
                         help="YAML file with training params (default: params.yaml).")
     parser.add_argument("--threshold", type=float, default=None,
-                        help="Probability threshold for labeling fraud (overrides params.yaml).")
+                        help="Fixed probability threshold in (0, 1) for labeling fraud "
+                             "(overrides params.yaml, which may use 'auto' = max F1 on valid).")
     parser.add_argument("--seed", type=int, default=None,
                         help="Random seed (overrides params.yaml).")
     parser.add_argument("--tracking-uri", default=None,

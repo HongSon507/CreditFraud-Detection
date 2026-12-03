@@ -12,6 +12,7 @@ import pytest
 
 from src.train import (
     compute_metrics,
+    find_best_threshold,
     format_confusion_matrices,
     load_metadata,
     load_train_params,
@@ -136,6 +137,49 @@ def test_run_training_reads_params_yaml(processed_dir: Path, tmp_path: Path):
     assert lgbm_params["num_leaves"] == 15
     assert lgbm_params["n_estimators"] == 20
     assert lgbm_params["early_stopping_rounds"] == 15
+
+
+def test_find_best_threshold_returns_max_f1_threshold():
+    y_true = np.array([0, 0, 0, 1, 1, 1])
+    scores = np.array([0.1, 0.2, 0.6, 0.5, 0.7, 0.9])
+
+    threshold = find_best_threshold(y_true, scores)
+
+    # Predicting score >= 0.5 gives P=0.75, R=1.0 -> F1=0.857, the best split.
+    assert threshold == pytest.approx(0.5)
+
+
+def test_find_best_threshold_is_clipped_and_safe_without_positives():
+    no_positives = find_best_threshold(np.array([0, 0, 0]), np.array([0.1, 0.2, 0.3]))
+    assert 0.01 <= no_positives <= 0.99
+    perfect = find_best_threshold(np.array([0, 1]), np.array([0.0, 1.0]))
+    assert 0.01 <= perfect <= 0.99
+
+
+def test_run_training_auto_threshold_is_per_model(processed_dir: Path, tmp_path: Path):
+    report = run_training(processed_dir, tmp_path / "models", threshold="auto")
+
+    thresholds = {
+        name: by_split["valid"]["threshold"] for name, by_split in report["metrics"].items()
+    }
+    assert all(0.0 < t < 1.0 for t in thresholds.values())
+    for name, by_split in report["metrics"].items():
+        assert by_split["test"]["threshold"] == thresholds[name]
+    assert report["serving"]["threshold"] == thresholds["lightgbm"]
+    assert report["serving"]["threshold_strategy"] == "max_f1_valid"
+
+
+def test_run_training_fixed_threshold_strategy(processed_dir: Path, tmp_path: Path):
+    report = run_training(processed_dir, tmp_path / "models", threshold=0.3)
+
+    assert report["serving"]["threshold"] == 0.3
+    assert report["serving"]["threshold_strategy"] == "fixed"
+    assert report["metrics"]["logistic_regression"]["test"]["threshold"] == 0.3
+
+
+def test_invalid_threshold_string_raises(processed_dir: Path, tmp_path: Path):
+    with pytest.raises(ValueError, match="threshold"):
+        run_training(processed_dir, tmp_path / "models", threshold="best")
 
 
 def test_explicit_missing_params_file_raises(processed_dir: Path, tmp_path: Path):

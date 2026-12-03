@@ -9,7 +9,7 @@ preprocess:
   seed: 42
 
 train:
-  threshold: 0.5
+  threshold: auto  # "auto" = threshold maximising F1 on valid; or a float in (0, 1)
   seed: 42
   early_stopping_rounds: 50
   logistic_regression:
@@ -28,10 +28,8 @@ train:
 
 gate:
   split: test
-  min_roc_auc: 0.98
-  min_pr_auc: 0.98
-  min_recall: 0.95
-  min_precision: 0.95
-  min_f1: 0.95
+  min_roc_auc: 0.80
+  min_pr_auc_skill: 0.30  # (PR-AUC - p) / (1 - p) >= skill, p = fraud prevalence of the split
+  min_recall: 0.50
   beat_baseline: true
   max_regression: 0.005

@@ -18,6 +18,7 @@ def tracked_run(full_processed_dir: Path, tmp_path: Path) -> dict:
     report = run_training(
         full_processed_dir,
         tmp_path / "models",
+        threshold=0.5,
         tracking_uri=uri,
         experiment_name="test-exp",
         artifact_location=(tmp_path / "mlruns").as_uri(),
@@ -52,6 +53,7 @@ def test_child_runs_log_params_metrics_and_curves(tracked_run: dict):
 
     assert lgb_run.data.params["learning_rate"] == "0.05"
     assert logistic_run.data.params["solver"] == "lbfgs"
+    assert lgb_run.data.params["decision_threshold"] == "0.5"
     for run in (lgb_run, logistic_run):
         assert {"test_roc_auc", "valid_pr_auc", "test_fn", "test_tp"} <= set(run.data.metrics)
     curve = client.get_metric_history(lgb_run.info.run_id, "curve_valid_binary_logloss")

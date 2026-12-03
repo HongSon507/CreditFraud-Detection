@@ -6,7 +6,7 @@
 # Flow:
 #   1. Run unit tests so broken code never retrains.
 #   2. Authenticate to GCP via Workload Identity Federation (keyless).
-#   3. Pull data + previous model metrics (baseline) from the DVC remote on GCS.
+#   3. Pull data + previous model (champion ONNX + metrics) from the DVC remote on GCS.
 #   4. Reproduce the DVC pipeline (dvc repro: preprocess -> train).
 #   5. Upload the run's MLflow store (mlflow.db + mlruns/) as a workflow artifact.
 #   6. Run the model quality gate (python -m src.gate). Abort on failure.
@@ -72,12 +72,17 @@ jobs:
 
       - name: Pull cached DVC artifacts & snapshot previous metrics
         run: |
-          dvc pull --allow-missing
-          if [ -f models/metrics.json ]; then
-            cp models/metrics.json "$RUNNER_TEMP/prev_metrics.json"
-            echo "Loaded baseline metrics from DVC remote."
+          # Raw dataset is mandatory: fail loudly here if missing from GCS or auth fails.
+          dvc pull data/creditcard_2023.csv.dvc
+          # Pull any previously cached stage outputs (allowed to be missing on first run).
+          dvc pull dvc.yaml --allow-missing
+          # Snapshot the previous production model (champion) before dvc repro overwrites it.
+          if [ -f models/fraud_pipeline.onnx ] && [ -f models/metrics.json ]; then
+            mkdir -p "$RUNNER_TEMP/champion"
+            cp models/fraud_pipeline.onnx models/metrics.json "$RUNNER_TEMP/champion/"
+            echo "Loaded champion model from DVC remote."
           else
-            echo "No previous baseline metrics found (first training run)."
+            echo "No previous champion model found (first training run)."
           fi
 
       - name: Reproduce DVC pipeline
@@ -103,11 +108,11 @@ jobs:
 
       - name: Evaluate model quality gate
         run: |
-          BASELINE_FLAG=""
-          if [ -f "$RUNNER_TEMP/prev_metrics.json" ]; then
-            BASELINE_FLAG="--baseline-metrics $RUNNER_TEMP/prev_metrics.json"
+          CHAMPION_FLAG=""
+          if [ -d "$RUNNER_TEMP/champion" ]; then
+            CHAMPION_FLAG="--champion-dir $RUNNER_TEMP/champion"
           fi
-          python -m src.gate --metrics models/metrics.json --params-file params.yaml $BASELINE_FLAG \
+          python -m src.gate --metrics models/metrics.json --params-file params.yaml $CHAMPION_FLAG \
             | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Push DVC artifacts to GCS

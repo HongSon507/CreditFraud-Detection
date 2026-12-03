@@ -8,6 +8,15 @@ A credit card fraud detection system built as an end-to-end **MLOps** project: d
 - **Data:** [Credit Card Fraud Detection Dataset 2023](https://www.kaggle.com/datasets/nelgiriyewithana/credit-card-fraud-detection-dataset-2023) with **568,630** transactions, 28 anonymized features (`V1`–`V28`) and the transaction amount (`Amount`). After cleaning and leakage-safe deduplication, **552,035** rows are stratified into **70% train / 15% valid / 15% test**.
 - **Models:** **Logistic Regression** (baseline) vs. **LightGBM**.
 
+### Dataset description
+
+| Column | Type | Description |
+| :--- | :--- | :--- |
+| `id` | int | Row identifier. Dropped before training because it leaks the label. |
+| `V1`–`V28` | float | 28 features (variables) transformed with **Principal Component Analysis (PCA)**. The original transaction attributes are not disclosed for privacy reasons. |
+| `Amount` | float | Transaction amount. It is the only feature not produced by PCA, so it is scaled (`StandardScaler`, fitted on train) together with `V1`–`V28`. |
+| `Class` | int | Label: `0` = legitimate, `1` = fraud. The 2023 dataset is balanced (about 50/50). |
+
 ```text
 CreditFraud-Detection/
 ├── .github/workflows/  # CI/CD pipeline (tests, Docker build, Cloud Run deploy)
