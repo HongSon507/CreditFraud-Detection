@@ -38,3 +38,8 @@ dev = [
 
 [tool.setuptools.packages.find]
 include = ["src*"]
+
+[tool.pytest.ini_options]
+# Cho phép `import tests.*` và `import src.*` khi chạy `pytest` trực tiếp (như trên CI)
+pythonpath = ["."]
+testpaths = ["tests"]
