@@ -1,4 +1,5 @@
 .git/
+.dvc/
 .venv/
 __pycache__/
 *.py[cod]

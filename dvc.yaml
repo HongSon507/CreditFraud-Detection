@@ -21,8 +21,7 @@ stages:
       - ${preprocess.output_dir}/test.csv
       - ${preprocess.output_dir}/scaler.pkl
     metrics:
-      - ${preprocess.output_dir}/metadata.json:
-          cache: false
+      - ${preprocess.output_dir}/metadata.json
 
   train:
     cmd: >-
@@ -46,5 +45,4 @@ stages:
       - models/fraud_pipeline.pkl
       - models/fraud_pipeline.onnx
     metrics:
-      - models/metrics.json:
-          cache: false
+      - models/metrics.json

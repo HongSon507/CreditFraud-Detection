@@ -1,0 +1,127 @@
+# Continuous Training (CT) workflow
+#
+# Triggered automatically when DVC-tracked data pointers (data/*.dvc) or
+# hyper-parameters (params.yaml) change on main, or manually via workflow_dispatch.
+#
+# Flow:
+#   1. Run unit tests so broken code never retrains.
+#   2. Authenticate to GCP via Workload Identity Federation (keyless).
+#   3. Pull data + previous model metrics (baseline) from the DVC remote on GCS.
+#   4. Reproduce the DVC pipeline (dvc repro: preprocess -> train).
+#   5. Upload the run's MLflow store (mlflow.db + mlruns/) as a workflow artifact.
+#   6. Run the model quality gate (python -m src.gate). Abort on failure.
+#   7. Push new DVC artifacts to gs://<bucket>/dvc and commit dvc.lock.
+
+name: Retrain Model (CT)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "data/*.dvc"
+      - "params.yaml"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Force full pipeline execution (dvc repro --force)"
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: retrain-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  id-token: write
+
+env:
+  PYTHON_VERSION: "3.14"
+  MLFLOW_DISABLE_AGENT_HINT: "1"
+
+jobs:
+  retrain:
+    name: Retrain & Gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Install training & DVC dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install ".[train,dev]" "dvc[gs]>=3.50"
+
+      - name: Run unit tests before training
+        run: pytest -v
+
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+          create_credentials_file: true
+
+      - name: Pull cached DVC artifacts & snapshot previous metrics
+        run: |
+          dvc pull --allow-missing
+          if [ -f models/metrics.json ]; then
+            cp models/metrics.json "$RUNNER_TEMP/prev_metrics.json"
+            echo "Loaded baseline metrics from DVC remote."
+          else
+            echo "No previous baseline metrics found (first training run)."
+          fi
+
+      - name: Reproduce DVC pipeline
+        run: |
+          if [ "${{ inputs.force }}" = "true" ]; then
+            dvc repro --force
+          else
+            dvc repro
+          fi
+
+      # MLflow on the runner is a throwaway SQLite file: keep it as a downloadable
+      # artifact (Actions run page -> Artifacts), also when the gate fails.
+      - name: Upload MLflow run
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mlflow-${{ github.run_id }}
+          path: |
+            mlflow.db
+            mlruns/
+          if-no-files-found: ignore
+          retention-days: 30
+
+      - name: Evaluate model quality gate
+        run: |
+          BASELINE_FLAG=""
+          if [ -f "$RUNNER_TEMP/prev_metrics.json" ]; then
+            BASELINE_FLAG="--baseline-metrics $RUNNER_TEMP/prev_metrics.json"
+          fi
+          python -m src.gate --metrics models/metrics.json --params-file params.yaml $BASELINE_FLAG \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Push DVC artifacts to GCS
+        run: dvc push
+
+      - name: Commit updated dvc.lock
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add dvc.lock
+          if git diff --cached --quiet; then
+            echo "dvc.lock is unchanged; nothing to commit."
+          else
+            git commit -m "chore(ct): update dvc.lock from automated retraining [skip ci]"
+            git pull --rebase origin main
+            git push origin HEAD:main
+          fi

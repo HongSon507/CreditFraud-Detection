@@ -25,3 +25,13 @@ train:
     colsample_bytree: 0.8
     class_weight: balanced
     verbose: -1
+
+gate:
+  split: test
+  min_roc_auc: 0.98
+  min_pr_auc: 0.98
+  min_recall: 0.95
+  min_precision: 0.95
+  min_f1: 0.95
+  beat_baseline: true
+  max_regression: 0.005
