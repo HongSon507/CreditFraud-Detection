@@ -1,0 +1,50 @@
+stages:
+  preprocess:
+    cmd: >-
+      python -m src.preprocess
+      --input ${preprocess.input}
+      --output-dir ${preprocess.output_dir}
+      --dedup-mode ${preprocess.dedup_mode}
+      --scaler ${preprocess.scaler}
+      --train-size ${preprocess.train_size}
+      --val-size ${preprocess.val_size}
+      --test-size ${preprocess.test_size}
+      --seed ${preprocess.seed}
+    deps:
+      - src/preprocess.py
+      - ${preprocess.input}
+    params:
+      - preprocess
+    outs:
+      - ${preprocess.output_dir}/train.csv
+      - ${preprocess.output_dir}/valid.csv
+      - ${preprocess.output_dir}/test.csv
+      - ${preprocess.output_dir}/scaler.pkl
+    metrics:
+      - ${preprocess.output_dir}/metadata.json:
+          cache: false
+
+  train:
+    cmd: >-
+      python -m src.train
+      --processed-dir ${preprocess.output_dir}
+      --output-dir models
+      --params-file params.yaml
+    deps:
+      - src/train.py
+      - src/tracking.py
+      - ${preprocess.output_dir}/train.csv
+      - ${preprocess.output_dir}/valid.csv
+      - ${preprocess.output_dir}/test.csv
+      - ${preprocess.output_dir}/scaler.pkl
+      - ${preprocess.output_dir}/metadata.json
+    params:
+      - train
+    outs:
+      - models/logistic_regression.pkl
+      - models/lightgbm.pkl
+      - models/fraud_pipeline.pkl
+      - models/fraud_pipeline.onnx
+    metrics:
+      - models/metrics.json:
+          cache: false

@@ -1,8 +1,8 @@
 # syntax=docker/dockerfile:1
 #
-# Multi-stage build với 2 image đích (đọc phụ thuộc trực tiếp từ pyproject.toml):
-#   serve (mặc định) : FastAPI + ONNX Runtime + NumPy (nhẹ, không cần sklearn/scipy/pandas/MLflow)
-#   train            : tiền xử lý, train, export ONNX, MLflow tracking
+# Multi-stage build with 2 targets (dependencies read from pyproject.toml):
+#   serve (default) : FastAPI + ONNX Runtime + NumPy (lightweight, no sklearn/scipy/pandas/MLflow)
+#   train           : preprocessing, training, ONNX export, MLflow tracking
 #
 #   docker build -t credit-fraud:serve .
 #   docker build -t credit-fraud:train --target train .
@@ -10,7 +10,7 @@
 ARG PYTHON_IMAGE=python:3.14-slim
 
 # --------------------------------------------------------------------------- #
-# Base runtime: gọn nhất có thể, không cài thêm gói hệ thống cho serve
+# Base runtime: as small as possible, no extra system packages for serve
 # --------------------------------------------------------------------------- #
 FROM ${PYTHON_IMAGE} AS runtime-base
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -20,7 +20,7 @@ RUN useradd --create-home --uid 1000 app
 WORKDIR /app
 
 # --------------------------------------------------------------------------- #
-# Builders: cài phụ thuộc từ pyproject.toml vào /opt/venv và dọn rác test/pip
+# Builders: install dependencies from pyproject.toml into /opt/venv, strip tests/pip
 # --------------------------------------------------------------------------- #
 FROM ${PYTHON_IMAGE} AS builder-base
 ENV PIP_DISABLE_PIP_VERSION_CHECK=1 \
@@ -29,7 +29,7 @@ RUN python -m venv /opt/venv
 ENV PATH="/opt/venv/bin:${PATH}"
 WORKDIR /tmp/build
 COPY pyproject.toml ./
-# Tạo stub src/ để tận dụng Docker layer cache khi chỉ sửa code trong src/
+# Stub src/ so the dependency layer stays cached when only src/ changes
 RUN mkdir -p src && touch src/__init__.py
 
 FROM builder-base AS builder-serve
@@ -44,15 +44,15 @@ RUN pip install ".[train]" \
 
 # --------------------------------------------------------------------------- #
 # Target: train
-#   MLflow trong container dùng kho riêng (không dùng chung mlflow.db của máy
-#   host vì artifact path trong đó là đường dẫn của host).
+#   MLflow in the container uses its own store (not the host mlflow.db, whose
+#   artifact paths point to host locations).
 #   docker run --rm -v "${PWD}/data:/app/data" -v "${PWD}/models:/app/models" \
 #       -v "${PWD}/mlflow-docker:/app/mlflow" credit-fraud:train
-#   Khi có MLflow server: thêm -e MLFLOW_TRACKING_URI=http://<host>:5000
-#   Trên Linux/CI có UID khác 1000: thêm --user "$(id -u):$(id -g)" khi mount volume ghi
+#   With an MLflow server: add -e MLFLOW_TRACKING_URI=http://<host>:5000
+#   On Linux/CI with UID != 1000: add --user "$(id -u):$(id -g)" for writable mounts
 # --------------------------------------------------------------------------- #
 FROM runtime-base AS train
-# libgomp1 (OpenMP) chỉ cần cho LightGBM ở giai đoạn train
+# libgomp1 (OpenMP) is only needed by LightGBM at training time
 RUN apt-get update \
     && apt-get install -y --no-install-recommends libgomp1 \
     && rm -rf /var/lib/apt/lists/*
@@ -65,12 +65,12 @@ USER app
 CMD ["python", "-m", "src.train", "--artifact-location", "/app/mlflow/mlruns"]
 
 # --------------------------------------------------------------------------- #
-# Target: serve (mặc định, đặt cuối cùng)
+# Target: serve (default, must stay last)
 #   docker run --rm -p 8000:8000 -v "${PWD}/models:/app/models:ro" credit-fraud:serve
 # --------------------------------------------------------------------------- #
 FROM runtime-base AS serve
 COPY --from=builder-serve /opt/venv /opt/venv
-# Chỉ cần code API; không cần sklearn, scipy, pandas, lightgbm hay MLflow.
+# API code only; no sklearn, scipy, pandas, lightgbm or MLflow needed.
 COPY src/__init__.py src/serve.py ./src/
 RUN mkdir -p /app/models && chown -R app:app /app
 ENV MODEL_DIR=/app/models \

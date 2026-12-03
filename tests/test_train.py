@@ -10,7 +10,13 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from src.train import compute_metrics, format_confusion_matrices, load_metadata, run_training
+from src.train import (
+    compute_metrics,
+    format_confusion_matrices,
+    load_metadata,
+    load_train_params,
+    run_training,
+)
 
 FEATURES = [f"V{i}" for i in range(1, 6)] + ["Amount"]
 TARGET = "Class"
@@ -71,7 +77,7 @@ def test_format_confusion_matrices_shows_all_cells():
     assert "lightgbm | test" in text
     for value in ("1,200", "3", "7", "990"):
         assert value in text
-    assert "Bỏ sót gian lận (FN): 7/997" in text
+    assert "Missed fraud (FN): 7/997" in text
 
 
 def test_compute_metrics_perfect_predictions():
@@ -94,10 +100,52 @@ def test_missing_feature_column_raises(processed_dir: Path, tmp_path: Path):
     pd.read_csv(processed_dir / "valid.csv").drop(columns=["V1"]).to_csv(
         processed_dir / "valid.csv", index=False
     )
-    with pytest.raises(ValueError, match="thiếu cột"):
+    with pytest.raises(ValueError, match="missing columns"):
         run_training(processed_dir, tmp_path / "models")
 
 
 def test_invalid_threshold_raises(processed_dir: Path, tmp_path: Path):
     with pytest.raises(ValueError, match="threshold"):
         run_training(processed_dir, tmp_path / "models", threshold=1.5)
+
+
+def test_run_training_reads_params_yaml(processed_dir: Path, tmp_path: Path):
+    params_path = tmp_path / "params.yaml"
+    params_path.write_text(
+        "\n".join(
+            [
+                "train:",
+                "  threshold: 0.65",
+                "  seed: 123",
+                "  early_stopping_rounds: 15",
+                "  lightgbm:",
+                "    n_estimators: 20",
+                "    learning_rate: 0.1",
+                "    num_leaves: 15",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    report = run_training(processed_dir, tmp_path / "models", params_file=params_path)
+
+    assert report["seed"] == 123
+    assert report["serving"]["threshold"] == 0.65
+    lgbm_params = report["params"]["lightgbm"]
+    assert lgbm_params["learning_rate"] == 0.1
+    assert lgbm_params["num_leaves"] == 15
+    assert lgbm_params["n_estimators"] == 20
+    assert lgbm_params["early_stopping_rounds"] == 15
+
+
+def test_explicit_missing_params_file_raises(processed_dir: Path, tmp_path: Path):
+    with pytest.raises(FileNotFoundError):
+        run_training(processed_dir, tmp_path / "models", params_file=tmp_path / "missing.yaml")
+
+
+def test_unknown_train_key_is_rejected(tmp_path: Path):
+    params_path = tmp_path / "params.yaml"
+    params_path.write_text("train:\n  early_stoping_rounds: 10\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="early_stoping_rounds"):
+        load_train_params(params_path)

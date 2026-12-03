@@ -150,7 +150,7 @@ def log_training_run(
             for name in pipelines
         }
 
-    logger.info("Đã log MLflow run %s vào %s", parent.info.run_id, tracking_uri)
+    logger.info("Logged MLflow run %s to %s", parent.info.run_id, tracking_uri)
     return {
         "tracking_uri": tracking_uri,
         "experiment_name": experiment_name,

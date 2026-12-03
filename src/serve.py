@@ -48,7 +48,7 @@ Transaction = create_model(
     "Transaction",
     __base__=_StrictModel,
     **{f"V{i}": (float, Field(..., description=f"PCA component V{i}")) for i in range(1, 29)},
-    Amount=(float, Field(..., ge=0, description="Số tiền giao dịch (chưa chuẩn hóa)")),
+    Amount=(float, Field(..., ge=0, description="Transaction amount (unscaled)")),
 )
 
 
@@ -86,19 +86,19 @@ def load_model(model_dir: Path) -> LoadedModel:
     """Load the ONNX serving pipeline and its config; fail fast on any mismatch."""
     metrics_path = model_dir / "metrics.json"
     if not metrics_path.exists():
-        raise FileNotFoundError(f"Không tìm thấy {metrics_path}. Hãy chạy: python -m src.train")
+        raise FileNotFoundError(f"{metrics_path} not found. Run: python -m src.train")
     report = json.loads(metrics_path.read_text(encoding="utf-8"))
     serving = report.get("serving")
     if not serving:
-        raise ValueError("metrics.json thiếu mục 'serving'. Hãy train lại bằng src.train mới nhất.")
+        raise ValueError("metrics.json is missing the 'serving' section. Retrain with the latest src.train.")
     if list(serving["feature_columns"]) != FEATURE_COLUMNS:
         raise ValueError(
-            f"Cột đặc trưng của mô hình {serving['feature_columns']} "
-            f"không khớp schema API {FEATURE_COLUMNS}"
+            f"Model feature columns {serving['feature_columns']} "
+            f"do not match the API schema {FEATURE_COLUMNS}"
         )
     pipeline_path = model_dir / serving["pipeline_file"]
     if not pipeline_path.exists():
-        raise FileNotFoundError(f"Không tìm thấy {pipeline_path}. Hãy chạy: python -m src.train")
+        raise FileNotFoundError(f"{pipeline_path} not found. Run: python -m src.train")
     session = ort.InferenceSession(str(pipeline_path), providers=["CPUExecutionProvider"])
     input_name = session.get_inputs()[0].name
     outputs = session.get_outputs()
@@ -141,18 +141,18 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     model_dir = Path(os.environ.get("MODEL_DIR", DEFAULT_MODEL_DIR))
     try:
         app.state.model = load_model(model_dir)
-        logger.info("Đã tải mô hình ONNX %s từ %s", app.state.model.model_name, model_dir)
+        logger.info("Loaded ONNX model %s from %s", app.state.model.model_name, model_dir)
     except (FileNotFoundError, ValueError) as exc:
         # Keep the API up so /health can report the problem instead of crash-looping.
         app.state.model = None
-        logger.error("Không tải được mô hình: %s", exc)
+        logger.error("Failed to load model: %s", exc)
     yield
 
 
 app = FastAPI(
     title="Credit Card Fraud Detection API",
     version="1.0.0",
-    description="Dự đoán xác suất gian lận cho giao dịch thẻ tín dụng (ONNX Runtime).",
+    description="Predicts fraud probability for credit card transactions (ONNX Runtime).",
     lifespan=lifespan,
 )
 
@@ -171,7 +171,7 @@ async def validation_error_handler(_: Request, exc: RequestValidationError) -> J
 def _require_model(request: Request) -> LoadedModel:
     model = getattr(request.app.state, "model", None)
     if model is None:
-        raise HTTPException(status_code=503, detail="Mô hình chưa sẵn sàng. Hãy train trước.")
+        raise HTTPException(status_code=503, detail="Model not ready. Train it first.")
     return model
 
 
@@ -179,8 +179,8 @@ def _safe_predict(model: LoadedModel, transactions: list[BaseModel]) -> list[Pre
     try:
         return predict(model, transactions)
     except Exception:
-        logger.exception("Lỗi khi dự đoán")
-        raise HTTPException(status_code=500, detail="Lỗi nội bộ khi dự đoán.") from None
+        logger.exception("Prediction failed")
+        raise HTTPException(status_code=500, detail="Internal error during prediction.") from None
 
 
 @app.get("/health")

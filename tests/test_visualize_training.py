@@ -102,14 +102,14 @@ def test_diagnose_ignores_tiny_absolute_gap():
     report = diagnose_overfitting(_curves([0.1, 0.01, 0.0004], [0.1, 0.01, 0.0016]))
 
     assert not report.is_overfitting
-    assert "Không thấy overfit" in report.verdict
+    assert "No overfitting" in report.verdict
 
 
 def test_diagnose_flags_large_gap():
     report = diagnose_overfitting(_curves([0.3, 0.1, 0.05], [0.4, 0.3, 0.25]))
 
     assert not report.is_overfitting
-    assert "Khoảng cách" in report.verdict
+    assert "Large train/valid gap" in report.verdict
 
 
 def test_confusion_matrices_match_metrics(processed_dir: Path, tmp_path: Path):

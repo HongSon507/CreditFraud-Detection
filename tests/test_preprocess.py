@@ -1,4 +1,4 @@
-"""Unit tests cho pipeline làm sạch, chuẩn hóa và chia tập dữ liệu."""
+"""Unit tests for the data cleaning, scaling and splitting pipeline."""
 
 from __future__ import annotations
 
@@ -45,21 +45,21 @@ def test_normalize_labels_handles_numeric_and_string() -> None:
 def test_clean_data_removes_leakage_corrupt_and_duplicates() -> None:
     df = _make_synthetic_df(100)
 
-    # Chèn 1 dòng NaN, 1 dòng Inf, 1 dòng Amount âm, 1 dòng nhãn sai
+    # Insert 1 NaN row, 1 Inf row, 1 negative Amount row, 1 invalid label row
     df.loc[0, "V1"] = np.nan
     df.loc[1, "V2"] = np.inf
     df.loc[2, "Amount"] = -10.0
     df[TARGET_COLUMN] = df[TARGET_COLUMN].astype(object)
     df.loc[3, TARGET_COLUMN] = "invalid_label"
 
-    # Chèn 1 dòng trùng hệt đặc trưng và 1 dòng trùng PCA nhưng khác Amount
+    # Insert 1 exact feature duplicate and 1 PCA duplicate with a different Amount
     dup_exact = df.iloc[[10]].copy()
     dup_exact["id"] = 999
     dup_pca = df.iloc[[11]].copy()
     dup_pca["id"] = 1000
     dup_pca["Amount"] = 9999.99
 
-    # Chèn cặp mâu thuẫn nhãn
+    # Insert a label-conflicting pair
     conflict_row = df.iloc[[12]].copy()
     conflict_row["id"] = 1001
     conflict_row[TARGET_COLUMN] = 1 - int(df.loc[12, TARGET_COLUMN])
@@ -92,12 +92,12 @@ def test_split_and_scale_no_data_leakage() -> None:
     assert len(valid_df) == 60
     assert len(test_df) == 60
 
-    # Tỷ lệ phân lớp 50/50 phải được bảo toàn trên cả 3 tập
+    # The 50/50 class ratio must be preserved across all 3 sets
     for split_df in (train_df, valid_df, test_df):
         ratio = split_df[TARGET_COLUMN].mean()
         assert np.isclose(ratio, 0.5, atol=0.02)
 
-    # Dịch chuyển phân phối tập test để kiểm chứng scaler chỉ fit trên train
+    # Shift the test distribution to verify the scaler is fit on train only
     test_shifted = test_df.copy()
     test_shifted["Amount"] = test_shifted["Amount"] + 500_000.0
 
@@ -105,7 +105,7 @@ def test_split_and_scale_no_data_leakage() -> None:
         train_df, valid_df, test_shifted, scaler_type="standard"
     )
     assert scaler is not None
-    # Train phải có mean ~ 0 và std ~ 1, không bị ảnh hưởng bởi tập test bị dịch chuyển
+    # Train must have mean ~ 0 and std ~ 1, unaffected by the shifted test set
     assert np.allclose(s_train[FEATURE_COLUMNS].mean().to_numpy(), 0.0, atol=1e-6)
     assert np.allclose(s_train[FEATURE_COLUMNS].std(ddof=0).to_numpy(), 1.0, atol=1e-6)
     assert s_test["Amount"].mean() > 10.0
@@ -143,5 +143,5 @@ def test_end_to_end_pipeline_saves_artifacts(tmp_path: Path) -> None:
 
 def test_split_data_rejects_invalid_ratios() -> None:
     cleaned, _ = clean_data(_make_synthetic_df(100))
-    with pytest.raises(ValueError, match="Tổng tỷ lệ"):
+    with pytest.raises(ValueError, match="Sum of train \\+ valid \\+ test ratios"):
         split_data(cleaned, train_size=0.7, val_size=0.2, test_size=0.2)

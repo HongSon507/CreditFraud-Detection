@@ -1,0 +1,27 @@
+preprocess:
+  input: data/creditcard_2023.csv
+  output_dir: data/processed
+  dedup_mode: pca
+  scaler: standard
+  train_size: 0.70
+  val_size: 0.15
+  test_size: 0.15
+  seed: 42
+
+train:
+  threshold: 0.5
+  seed: 42
+  early_stopping_rounds: 50
+  logistic_regression:
+    max_iter: 1000
+    solver: lbfgs
+    class_weight: balanced
+  lightgbm:
+    n_estimators: 2000
+    learning_rate: 0.05
+    num_leaves: 63
+    subsample: 0.8
+    subsample_freq: 1
+    colsample_bytree: 0.8
+    class_weight: balanced
+    verbose: -1

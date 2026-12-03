@@ -1,17 +1,17 @@
-"""Pipeline xử lý dữ liệu phát hiện gian lận thẻ tín dụng (Credit Card Fraud Detection).
+"""Data preprocessing pipeline for Credit Card Fraud Detection.
 
-Bao gồm các bước:
-1. Đọc và kiểm tra schema dữ liệu gốc (`data/creditcard_2023.csv`).
-2. Làm sạch dữ liệu & chuẩn hóa nhãn (`Class`):
-   - Loại bỏ cột định danh gây rò rỉ nhãn (`id`).
-   - Kiểm tra / ánh xạ nhãn nhị phân `Class` (0: Hợp lệ / Legitimate, 1: Gian lận / Fraud).
-   - Xử lý giá trị khuyết thiếu (`NaN`), vô cực (`±Inf`) và giao dịch có `Amount < 0`.
-   - Loại bỏ mẫu mâu thuẫn nhãn và bản ghi trùng lặp (mặc định khử trùng lặp trên
-     vector PCA `V1..V28` để ngăn rò rỉ dữ liệu giữa các tập do `Amount` tổng hợp).
-3. Chia dữ liệu phân tầng (Stratified Split) thành `train` / `valid` / `test` (mặc định 70/15/15).
-4. Chuẩn hóa đặc trưng (`StandardScaler` mặc định):
-   - Chỉ `fit` trên tập `train`, sau đó `transform` cho `train`, `valid`, `test` (chống Data Leakage).
-5. Lưu các tập dữ liệu đầu ra, bộ `scaler.pkl` và `metadata.json`.
+Steps:
+1. Load the raw data and validate its schema (`data/creditcard_2023.csv`).
+2. Clean the data & normalize labels (`Class`):
+   - Drop the label-leaking identifier column (`id`).
+   - Validate / map the binary `Class` label (0: Legitimate, 1: Fraud).
+   - Handle missing values (`NaN`), infinities (`±Inf`) and transactions with `Amount < 0`.
+   - Remove label-conflicting samples and duplicate records (by default deduplicate on
+     the PCA vector `V1..V28` to prevent cross-split leakage caused by the synthetic `Amount`).
+3. Stratified split into `train` / `valid` / `test` (default 70/15/15).
+4. Scale features (`StandardScaler` by default):
+   - `fit` on `train` only, then `transform` `train`, `valid`, `test` (prevents data leakage).
+5. Save the output splits, `scaler.pkl` and `metadata.json`.
 """
 
 from __future__ import annotations
@@ -62,28 +62,28 @@ STRING_LABEL_MAP: dict[str, int] = {
 
 
 def load_raw_data(input_path: str | Path) -> pd.DataFrame:
-    """Đọc tệp CSV gốc và kiểm tra sự tồn tại của các cột bắt buộc."""
+    """Read the raw CSV file and check that the required columns exist."""
     path = Path(input_path)
     if not path.exists():
-        raise FileNotFoundError(f"Không tìm thấy tệp dữ liệu gốc tại: {path}")
+        raise FileNotFoundError(f"Raw data file not found at: {path}")
 
-    logger.info("Đang đọc dữ liệu gốc từ %s ...", path)
+    logger.info("Reading raw data from %s ...", path)
     df = pd.read_csv(path)
     df.columns = [col.strip() for col in df.columns]
 
     required_cols = set(FEATURE_COLUMNS + [TARGET_COLUMN])
     missing_cols = sorted(required_cols - set(df.columns))
     if missing_cols:
-        raise ValueError(f"Dữ liệu thiếu các cột bắt buộc: {missing_cols}")
+        raise ValueError(f"Data is missing required columns: {missing_cols}")
 
-    logger.info("Đã đọc thành công %d dòng, %d cột.", len(df), df.shape[1])
+    logger.info("Successfully read %d rows, %d columns.", len(df), df.shape[1])
     return df
 
 
 def normalize_labels(series: pd.Series) -> pd.Series:
-    """Chuẩn hóa cột nhãn `Class` về số nguyên nhị phân {0, 1}.
+    """Normalize the `Class` label column to binary integers {0, 1}.
 
-    Các giá trị không hợp lệ hoặc bị thiếu sẽ được gán `NaN` để bước làm sạch loại bỏ.
+    Invalid or missing values are set to `NaN` so the cleaning step can drop them.
     """
     if pd.api.types.is_bool_dtype(series):
         return series.astype("float64")
@@ -106,42 +106,42 @@ def clean_data(
     df: pd.DataFrame,
     dedup_mode: str = "pca",
 ) -> tuple[pd.DataFrame, dict[str, Any]]:
-    """Làm sạch dữ liệu, chuẩn hóa nhãn và khử trùng lặp chống rò rỉ dữ liệu.
+    """Clean the data, normalize labels and deduplicate to prevent data leakage.
 
     Args:
-        df: DataFrame dữ liệu gốc.
-        dedup_mode: Chế độ khử trùng lặp:
-            - `"pca"`: Khử trùng lặp cả toàn bộ đặc trưng lẫn vector `V1..V28`
-              (khuyên dùng cho bộ `creditcard_2023` vì `Amount` được sinh ngẫu nhiên).
-            - `"exact"`: Chỉ khử trùng lặp khi trùng khớp toàn bộ `V1..V28` + `Amount`.
-            - `"none"`: Không khử trùng lặp đặc trưng.
+        df: Raw data DataFrame.
+        dedup_mode: Deduplication mode:
+            - `"pca"`: Deduplicate on both the full feature set and the `V1..V28` vector
+              (recommended for `creditcard_2023` since `Amount` is randomly generated).
+            - `"exact"`: Deduplicate only on exact matches of `V1..V28` + `Amount`.
+            - `"none"`: No feature deduplication.
 
     Returns:
-        Tuple gồm `(cleaned_df, report_dict)`.
+        Tuple of `(cleaned_df, report_dict)`.
     """
     if dedup_mode not in {"pca", "exact", "none"}:
-        raise ValueError(f"dedup_mode không hợp lệ: {dedup_mode!r}. Chọn 'pca', 'exact' hoặc 'none'.")
+        raise ValueError(f"Invalid dedup_mode: {dedup_mode!r}. Choose 'pca', 'exact' or 'none'.")
 
     work = df.copy()
     work.columns = [c.strip() for c in work.columns]
     initial_rows = len(work)
 
-    # 1. Loại bỏ cột gây rò rỉ nhãn (ví dụ cột 'id' tăng dần theo Class)
+    # 1. Drop label-leaking columns (e.g. 'id', which increases with Class)
     dropped_columns = [c for c in LEAKAGE_COLUMNS if c in work.columns]
     if dropped_columns:
         work = work.drop(columns=dropped_columns)
 
-    # Chỉ giữ đúng các cột đặc trưng + nhãn chuẩn
+    # Keep only the standard feature columns + label
     work = work[FEATURE_COLUMNS + [TARGET_COLUMN]].copy()
 
-    # 2. Chuẩn hóa & kiểm tra nhãn Class
+    # 2. Normalize & validate the Class label
     work[TARGET_COLUMN] = normalize_labels(work[TARGET_COLUMN])
     invalid_label_rows = int(work[TARGET_COLUMN].isna().sum())
     if invalid_label_rows > 0:
         work = work.dropna(subset=[TARGET_COLUMN])
     work[TARGET_COLUMN] = work[TARGET_COLUMN].astype("int64")
 
-    # 3. Ép kiểu số cho đặc trưng, xử lý NaN và ±Inf
+    # 3. Coerce features to numeric, handle NaN and ±Inf
     for col in FEATURE_COLUMNS:
         work[col] = pd.to_numeric(work[col], errors="coerce")
 
@@ -154,19 +154,19 @@ def clean_data(
     if missing_feature_rows > 0:
         work = work.dropna(subset=FEATURE_COLUMNS)
 
-    # 4. Loại bỏ các giao dịch có Amount âm (không hợp lệ về mặt nghiệp vụ)
+    # 4. Drop transactions with negative Amount (invalid from a business standpoint)
     negative_amount_rows = int((work["Amount"] < 0).sum())
     if negative_amount_rows > 0:
         work = work.loc[work["Amount"] >= 0]
 
-    # 5. Loại bỏ các bản ghi có đặc trưng giống hệt nhau nhưng mâu thuẫn nhãn Class
+    # 5. Drop records with identical features but conflicting Class labels
     conflict_subset = PCA_COLUMNS if dedup_mode == "pca" else FEATURE_COLUMNS
     label_nunique = work.groupby(conflict_subset, sort=False)[TARGET_COLUMN].transform("nunique")
     conflicting_label_rows = int((label_nunique > 1).sum())
     if conflicting_label_rows > 0:
         work = work.loc[label_nunique == 1]
 
-    # 6. Khử trùng lặp bản ghi
+    # 6. Deduplicate records
     exact_duplicates_removed = 0
     pca_duplicates_removed = 0
     if dedup_mode in {"pca", "exact"}:
@@ -207,15 +207,15 @@ def split_data(
     test_size: float = 0.15,
     random_state: int = 42,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-    """Chia dữ liệu thành 3 tập `train`, `valid`, `test` theo phương pháp phân tầng (Stratified)."""
+    """Split the data into stratified `train`, `valid` and `test` sets."""
     for name, ratio in [("train_size", train_size), ("val_size", val_size), ("test_size", test_size)]:
         if ratio <= 0 or ratio >= 1:
-            raise ValueError(f"{name} phải nằm trong khoảng (0, 1), nhận được: {ratio}")
+            raise ValueError(f"{name} must be in the range (0, 1), got: {ratio}")
 
     total_ratio = train_size + val_size + test_size
     if not np.isclose(total_ratio, 1.0, atol=1e-6):
         raise ValueError(
-            f"Tổng tỷ lệ train + valid + test phải bằng 1.0, nhận được: {total_ratio:.6f}"
+            f"Sum of train + valid + test ratios must equal 1.0, got: {total_ratio:.6f}"
         )
 
     holdout_size = val_size + test_size
@@ -251,7 +251,7 @@ def _create_scaler(scaler_type: str) -> BaseEstimator:
     }
     if scaler_type not in scalers:
         raise ValueError(
-            f"scaler_type không hợp lệ: {scaler_type!r}. Chọn một trong {sorted(scalers)}."
+            f"Invalid scaler_type: {scaler_type!r}. Choose one of {sorted(scalers)}."
         )
     return scalers[scaler_type]()
 
@@ -262,7 +262,7 @@ def scale_splits(
     test_df: pd.DataFrame,
     scaler_type: str = "standard",
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, BaseEstimator | None]:
-    """Chuẩn hóa đặc trưng số: CHỈ `fit` trên tập `train`, sau đó `transform` cho cả 3 tập."""
+    """Scale numeric features: `fit` on `train` ONLY, then `transform` all 3 sets."""
     if scaler_type == "none":
         return train_df.copy(), valid_df.copy(), test_df.copy(), None
 
@@ -300,14 +300,14 @@ def run_preprocessing_pipeline(
     test_size: float = 0.15,
     random_state: int = 42,
 ) -> dict[str, Any]:
-    """Thực thi toàn bộ pipeline xử lý dữ liệu và lưu kết quả ra thư mục đích."""
+    """Run the full preprocessing pipeline and save the results to the output directory."""
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
     raw_df = load_raw_data(input_path)
     cleaned_df, cleaning_report = clean_data(raw_df, dedup_mode=dedup_mode)
     logger.info(
-        "Làm sạch hoàn tất: giữ lại %d/%d dòng (đã loại %d dòng).",
+        "Cleaning complete: kept %d/%d rows (removed %d rows).",
         cleaning_report["cleaned_rows"],
         cleaning_report["initial_rows"],
         cleaning_report["total_rows_removed"],
@@ -338,7 +338,7 @@ def run_preprocessing_pipeline(
     scaler_path = out_dir / "scaler.pkl"
     metadata_path = out_dir / "metadata.json"
 
-    logger.info("Đang lưu các tập train, valid, test vào %s ...", out_dir)
+    logger.info("Saving train, valid, test sets to %s ...", out_dir)
     train_df.to_csv(train_path, index=False)
     valid_df.to_csv(valid_path, index=False)
     test_df.to_csv(test_path, index=False)
@@ -386,44 +386,44 @@ def run_preprocessing_pipeline(
     }
 
     metadata_path.write_text(json.dumps(metadata, indent=2, ensure_ascii=False), encoding="utf-8")
-    logger.info("Đã lưu metadata tại %s", metadata_path)
+    logger.info("Saved metadata to %s", metadata_path)
     return metadata
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Làm sạch, chuẩn hóa và chia tập dữ liệu Credit Card Fraud Detection."
+        description="Clean, scale and split the Credit Card Fraud Detection dataset."
     )
     parser.add_argument(
         "--input",
         type=str,
         default="data/creditcard_2023.csv",
-        help="Đường dẫn tới tệp dữ liệu gốc CSV.",
+        help="Path to the raw CSV data file.",
     )
     parser.add_argument(
         "--output-dir",
         type=str,
         default="data/processed",
-        help="Thư mục lưu dữ liệu đã xử lý (train/valid/test, scaler, metadata).",
+        help="Directory for processed data (train/valid/test, scaler, metadata).",
     )
     parser.add_argument(
         "--dedup-mode",
         type=str,
         choices=["pca", "exact", "none"],
         default="pca",
-        help="Chế độ khử trùng lặp: 'pca' (khử trùng vector V1..V28), 'exact', hoặc 'none'.",
+        help="Deduplication mode: 'pca' (deduplicate on V1..V28 vector), 'exact', or 'none'.",
     )
     parser.add_argument(
         "--scaler",
         type=str,
         choices=["standard", "robust", "minmax", "none"],
         default="standard",
-        help="Phương pháp chuẩn hóa đặc trưng (fit trên tập train).",
+        help="Feature scaling method (fit on the train set).",
     )
-    parser.add_argument("--train-size", type=float, default=0.70, help="Tỷ lệ tập train.")
-    parser.add_argument("--val-size", type=float, default=0.15, help="Tỷ lệ tập valid.")
-    parser.add_argument("--test-size", type=float, default=0.15, help="Tỷ lệ tập test.")
-    parser.add_argument("--seed", type=int, default=42, help="Random seed cố định.")
+    parser.add_argument("--train-size", type=float, default=0.70, help="Train set ratio.")
+    parser.add_argument("--val-size", type=float, default=0.15, help="Validation set ratio.")
+    parser.add_argument("--test-size", type=float, default=0.15, help="Test set ratio.")
+    parser.add_argument("--seed", type=int, default=42, help="Fixed random seed.")
     return parser.parse_args()
 
 
@@ -443,7 +443,7 @@ def main() -> None:
         test_size=args.test_size,
         random_state=args.seed,
     )
-    print("\n=== TÓM TẮT KẾT QUẢ XỬ LÝ DỮ LIỆU ===")
+    print("\n=== DATA PREPROCESSING SUMMARY ===")
     print(json.dumps(metadata, indent=2, ensure_ascii=False))
 
 

@@ -72,7 +72,7 @@ def load_lightgbm_curves(model_path: Path) -> Curves:
     """Read train/valid curves stored on the fitted LGBMClassifier."""
     if not model_path.exists():
         raise FileNotFoundError(
-            f"Không tìm thấy {model_path}. Hãy train trước: python -m src.train"
+            f"{model_path} not found. Train first: python -m src.train"
         )
     with model_path.open("rb") as f:
         model = pickle.load(f)  # trusted artifact produced by src.train
@@ -80,8 +80,8 @@ def load_lightgbm_curves(model_path: Path) -> Curves:
     missing = [s for s in ("train", "valid") if LOSS_KEY not in history.get(s, {})]
     if missing:
         raise ValueError(
-            f"Mô hình thiếu lịch sử cho {missing}. "
-            "Hãy train lại bằng phiên bản src.train mới nhất."
+            f"Model is missing training history for {missing}. "
+            "Retrain with the latest version of src.train."
         )
     return {
         split: {key: list(map(float, values)) for key, values in history[split].items()}
@@ -107,7 +107,7 @@ def train_logistic_sgd_curves(
 ) -> Curves:
     """Train a logistic model with SGD and record loss/PR-AUC after every epoch."""
     if epochs < 1:
-        raise ValueError(f"epochs phải >= 1, nhận được {epochs}")
+        raise ValueError(f"epochs must be >= 1, got {epochs}")
     rng = np.random.default_rng(seed)
     model = SGDClassifier(loss="log_loss", alpha=SGD_ALPHA, random_state=seed)
     classes = np.array([0, 1])
@@ -132,7 +132,7 @@ def diagnose_overfitting(curves: Curves) -> OverfitReport:
     train_loss = np.asarray(curves["train"][LOSS_KEY])
     valid_loss = np.asarray(curves["valid"][LOSS_KEY])
     if len(train_loss) == 0 or len(train_loss) != len(valid_loss):
-        raise ValueError("Đường cong train và valid phải cùng độ dài và không rỗng")
+        raise ValueError("Train and valid curves must be non-empty and of equal length")
 
     best_idx = int(np.argmin(valid_loss))
     best_valid = float(valid_loss[best_idx])
@@ -144,13 +144,13 @@ def diagnose_overfitting(curves: Curves) -> OverfitReport:
     keeps_rising = rise > OVERFIT_RISE_TOLERANCE
     large_gap = gap > GAP_TOLERANCE and (final_valid - final_train) > MIN_ABS_GAP
     if keeps_rising and large_gap:
-        verdict = "Overfit: valid loss tăng lại sau epoch tốt nhất và lệch xa train loss."
+        verdict = "Overfitting: valid loss rises after the best epoch and diverges from train loss."
     elif keeps_rising:
-        verdict = "Có dấu hiệu overfit: valid loss tăng lại sau epoch tốt nhất."
+        verdict = "Signs of overfitting: valid loss rises after the best epoch."
     elif large_gap:
-        verdict = "Khoảng cách train/valid lớn, cần theo dõi thêm."
+        verdict = "Large train/valid gap, needs further monitoring."
     else:
-        verdict = "Không thấy overfit: train và valid loss đi sát nhau."
+        verdict = "No overfitting: train and valid loss track closely."
 
     return OverfitReport(
         best_epoch=best_idx + 1,
@@ -208,13 +208,13 @@ def load_confusion_matrices(metrics_path: Path, split: str = "test") -> dict[str
     """Read 2x2 matrices [[tn, fp], [fn, tp]] per model from models/metrics.json."""
     if not metrics_path.exists():
         raise FileNotFoundError(
-            f"Không tìm thấy {metrics_path}. Hãy train trước: python -m src.train"
+            f"{metrics_path} not found. Train first: python -m src.train"
         )
     metrics = json.loads(metrics_path.read_text(encoding="utf-8"))["metrics"]
     matrices = {}
     for name, by_split in metrics.items():
         if split not in by_split:
-            raise ValueError(f"metrics.json không có tập '{split}' cho mô hình {name}")
+            raise ValueError(f"metrics.json has no '{split}' split for model {name}")
         cm = by_split[split]["confusion_matrix"]
         matrices[name] = np.array([[cm["tn"], cm["fp"]], [cm["fn"], cm["tp"]]])
     return matrices
@@ -224,7 +224,7 @@ def plot_confusion_matrices(
     matrices: dict[str, np.ndarray], output_path: Path, split: str = "test"
 ) -> Path:
     """Heatmap per model showing sample counts only."""
-    labels = ["hợp lệ", "gian lận"]
+    labels = ["legit", "fraud"]
     fig, axes = plt.subplots(1, len(matrices), figsize=(5 * len(matrices), 4.5), squeeze=False)
     for ax, (name, cm) in zip(axes[0], matrices.items()):
         ax.imshow(cm, cmap="Blues", vmin=0, vmax=max(int(cm.max()), 1))
@@ -235,10 +235,10 @@ def plot_confusion_matrices(
                         ha="center", va="center", color=color, fontsize=12)
         ax.set_xticks([0, 1], labels=labels)
         ax.set_yticks([0, 1], labels=labels)
-        ax.set_xlabel("Dự đoán")
-        ax.set_ylabel("Nhãn thật")
+        ax.set_xlabel("Predicted")
+        ax.set_ylabel("Actual")
         ax.set_title(f"{name} ({split})")
-    fig.suptitle("Ma trận nhầm lẫn (số mẫu)")
+    fig.suptitle("Confusion matrices (sample counts)")
     fig.tight_layout()
     output_path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(output_path, dpi=120, bbox_inches="tight")
@@ -260,9 +260,9 @@ def run_visualization(
     X_train, y_train = splits["train"]
     X_valid, y_valid = splits["valid"]
 
-    logger.info("Đọc đường cong LightGBM từ %s", models_dir / "lightgbm.pkl")
+    logger.info("Reading LightGBM curves from %s", models_dir / "lightgbm.pkl")
     lightgbm_curves = load_lightgbm_curves(models_dir / "lightgbm.pkl")
-    logger.info("Train Logistic (SGD) %d epoch để lấy đường cong...", epochs)
+    logger.info("Training Logistic (SGD) for %d epochs to collect curves...", epochs)
     logistic_curves = train_logistic_sgd_curves(
         X_train, y_train, X_valid, y_valid, epochs, seed
     )
@@ -287,13 +287,13 @@ def run_visualization(
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Vẽ learning curve để kiểm tra overfit.")
+    parser = argparse.ArgumentParser(description="Plot learning curves to check for overfitting.")
     parser.add_argument("--processed-dir", type=Path, default=DEFAULT_PROCESSED_DIR)
     parser.add_argument("--models-dir", type=Path, default=DEFAULT_MODELS_DIR)
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT,
-                        help="Đường dẫn ảnh PNG. File JSON tóm tắt được lưu cạnh ảnh.")
+                        help="Output PNG path. A JSON summary is saved next to it.")
     parser.add_argument("--epochs", type=int, default=DEFAULT_EPOCHS,
-                        help="Số epoch cho Logistic (SGD).")
+                        help="Number of epochs for Logistic (SGD).")
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
     return parser.parse_args()
 
@@ -310,9 +310,9 @@ def main() -> None:
             name, report["best_epoch"], report["total_epochs"],
             report["final_train_loss"], report["final_valid_loss"], report["verdict"],
         )
-    logger.info("Đã lưu ảnh: %s", result["figure"])
-    logger.info("Đã lưu ma trận nhầm lẫn: %s", result["confusion_matrix_figure"])
-    logger.info("Đã lưu tóm tắt: %s", result["summary"])
+    logger.info("Saved figure: %s", result["figure"])
+    logger.info("Saved confusion matrices: %s", result["confusion_matrix_figure"])
+    logger.info("Saved summary: %s", result["summary"])
 
 
 if __name__ == "__main__":

@@ -1,122 +1,134 @@
 # CreditFraud-Detection
 
-Dự án xây dựng hệ thống phát hiện giao dịch thẻ tín dụng gian lận (**Credit Card Fraud Detection**), hướng tới triển khai quy trình **MLOps** hoàn chỉnh từ tiền xử lý dữ liệu, huấn luyện mô hình đến đóng gói và vận hành.
+A credit card fraud detection system built as an end-to-end **MLOps** project: data preprocessing, model training, experiment tracking, packaging and serving.
 
-## Giới thiệu
+## Overview
 
-- **Bài toán:** Phân loại nhị phân giao dịch thẻ tín dụng (`0`: Hợp lệ, `1`: Gian lận).
-- **Dữ liệu:** [Credit Card Fraud Detection Dataset 2023](https://www.kaggle.com/datasets/nelgiriyewithana/credit-card-fraud-detection-dataset-2023) gồm **568.630** giao dịch với 28 đặc trưng ẩn danh (`V1`–`V28`) và giá trị giao dịch (`Amount`). Sau bước làm sạch và khử trùng lặp chống rò rỉ dữ liệu, **552.035** mẫu được chia phân tầng theo tỷ lệ **70% Train / 15% Valid / 15% Test**.
-- **Mô hình:** So sánh giữa **Logistic Regression** (baseline) và **LightGBM**.
+- **Task:** Binary classification of credit card transactions (`0`: legitimate, `1`: fraud).
+- **Data:** [Credit Card Fraud Detection Dataset 2023](https://www.kaggle.com/datasets/nelgiriyewithana/credit-card-fraud-detection-dataset-2023) with **568,630** transactions, 28 anonymized features (`V1`–`V28`) and the transaction amount (`Amount`). After cleaning and leakage-safe deduplication, **552,035** rows are stratified into **70% train / 15% valid / 15% test**.
+- **Models:** **Logistic Regression** (baseline) vs. **LightGBM**.
 
 ```text
 CreditFraud-Detection/
-├── data/               # Dữ liệu gốc & dữ liệu đã qua xử lý (không đẩy lên Git)
-├── models/             # Mô hình (.pkl, fraud_pipeline.onnx) và báo cáo metrics.json
-├── src/                # Mã nguồn preprocess.py, train.py, tracking.py, serve.py
+├── .github/workflows/  # CI/CD pipeline (tests, Docker build, Cloud Run deploy)
+├── data/               # Raw & processed data (not committed to Git)
+├── models/             # Trained models (.pkl, fraud_pipeline.onnx) and metrics.json
+├── src/                # preprocess.py, train.py, tracking.py, serve.py
 ├── tests/              # Unit tests
-├── Dockerfile          # Multi-stage: target serve (ONNX, mặc định) và train
-└── pyproject.toml      # Quản lý phụ thuộc tách nhóm (serve mặc định, [train], [dev])
+├── Dockerfile          # Multi-stage: serve (ONNX, default) and train targets
+├── dvc.yaml            # Reproducible pipeline: preprocess -> train
+├── params.yaml         # Preprocessing and training hyper-parameters
+└── pyproject.toml      # Dependency groups (serve by default, [train], [dev])
 ```
 
-## Kết quả thực nghiệm (Tập Test)
+## Results (Test Set)
 
-| Mô hình | ROC-AUC | PR-AUC | Precision | Recall | F1-Score |
+| Model | ROC-AUC | PR-AUC | Precision | Recall | F1-Score |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| **Logistic Regression** *(Baseline)* | 0.9938 | 0.9949 | 0.9783 | 0.9515 | 0.9647 |
+| **Logistic Regression** *(baseline)* | 0.9938 | 0.9949 | 0.9783 | 0.9515 | 0.9647 |
 | **LightGBM** | **1.0000** | **0.9999** | **0.9996** | **1.0000** | **0.9998** |
 
-*(Chi tiết kết quả trên cả hai tập `valid` và `test` được lưu tại `models/metrics.json` sau khi huấn luyện.)*
+*(Full valid and test results are written to `models/metrics.json` after training.)*
 
-## Cách chạy dự án
+## Getting Started
 
-### 1. Chuẩn bị dữ liệu
-Tải tệp `creditcard_2023.csv` từ Kaggle và đặt vào `data/creditcard_2023.csv`, hoặc dùng Kaggle CLI:
+### 1. Get the data
+Download `creditcard_2023.csv` from Kaggle into `data/creditcard_2023.csv`, or use the Kaggle CLI:
 
 ```bash
 kaggle datasets download -d nelgiriyewithana/credit-card-fraud-detection-dataset-2023 -p data --unzip
 ```
 
-### 2. Chạy trên môi trường Local
+### 2. Run locally
 
 ```bash
 pip install -e ".[train,dev]"
 
-# Tiền xử lý & chia tập dữ liệu
+# Clean, split and scale the data
 python -m src.preprocess
 
-# Huấn luyện, đánh giá & export ONNX
+# Train, evaluate and export ONNX (hyper-parameters are read from params.yaml)
 python -m src.train
 
-# Chạy kiểm thử
+# Run the test suite
 python -m pytest -v
 ```
 
-### 3. Chạy bằng Docker
+### 3. Reproducible pipeline with DVC
 
-Dockerfile dùng multi-stage build với hai image đích (đọc phụ thuộc trực tiếp từ `pyproject.toml`), giúp image phục vụ cực nhẹ nhờ chạy bằng ONNX Runtime thay vì mang theo `scikit-learn`, `scipy`, `pandas`, `lightgbm`, `mlflow`:
+`dvc.yaml` chains `preprocess -> train`, and every parameter lives in `params.yaml`. Edit a value (e.g. `train.lightgbm.learning_rate`) and DVC re-runs only the affected stages:
 
-| Target | Nhóm phụ thuộc (`pyproject.toml`) | Nội dung | Dùng cho |
+```bash
+pip install "dvc[gs]"
+dvc init
+dvc repro          # run the pipeline
+dvc metrics show   # compare metrics
+```
+
+### 4. Run with Docker
+
+The Dockerfile uses a multi-stage build with two targets (dependencies read directly from `pyproject.toml`). The serving image stays small because it runs on ONNX Runtime instead of shipping `scikit-learn`, `scipy`, `pandas`, `lightgbm` and `mlflow`:
+
+| Target | Dependency group (`pyproject.toml`) | Contents | Used for |
 | :--- | :--- | :--- | :--- |
-| `serve` *(mặc định)* | `dependencies` (`fastapi`, `uvicorn`, `numpy`, `onnxruntime`) | Chỉ `src/serve.py`, user không phải root, có `HEALTHCHECK` | Chạy API |
-| `train` | `.[train]` | Toàn bộ `src/`, LightGBM, MLflow, export ONNX | Tiền xử lý và huấn luyện |
+| `serve` *(default)* | `dependencies` (`fastapi`, `uvicorn`, `numpy`, `onnxruntime`) | `src/serve.py` only, non-root user, `HEALTHCHECK` | Serving the API |
+| `train` | `.[train]` | All of `src/`, LightGBM, MLflow, ONNX export | Preprocessing and training |
 
 ```bash
 docker build -t credit-fraud:serve .
 docker build -t credit-fraud:train --target train .
 
-# Tiền xử lý và huấn luyện (MLflow trong container lưu ở ./mlflow-docker)
+# Preprocess and train (MLflow data in the container is stored in ./mlflow-docker)
 docker run --rm -v "${PWD}/data:/app/data" credit-fraud:train python -m src.preprocess
 docker run --rm -v "${PWD}/data:/app/data" -v "${PWD}/models:/app/models" \
     -v "${PWD}/mlflow-docker:/app/mlflow" credit-fraud:train
 
-# Chạy Serving API, mô hình mount chỉ-đọc từ models/
+# Serve the API with models mounted read-only from models/
 docker run --rm -p 8000:8000 -v "${PWD}/models:/app/models:ro" credit-fraud:serve
 ```
 
-Container train không dùng chung `mlflow.db` của máy host, vì đường dẫn artifact trong đó là đường dẫn của host. Khi có MLflow tracking server, truyền `-e MLFLOW_TRACKING_URI=http://<host>:5000` để mọi nơi log về cùng một chỗ.
+The train container does not share the host `mlflow.db`, because the artifact paths stored there point to host locations. With an MLflow tracking server, pass `-e MLFLOW_TRACKING_URI=http://<host>:5000` so every run logs to the same place.
 
 ## Experiment Tracking (MLflow, local)
 
-Mỗi lần chạy `python -m src.train` sẽ tự log lên MLflow, lưu tại `mlflow.db` (SQLite) và `mlruns/` (artifact). Cả hai đều không đẩy lên Git.
+Each `python -m src.train` run is logged to MLflow, stored in `mlflow.db` (SQLite) and `mlruns/` (artifacts). Neither is committed to Git.
 
-| Run | Nội dung được log |
+| Run | What is logged |
 | :--- | :--- |
-| `training` (run cha) | Thư mục dữ liệu, thời điểm tiền xử lý, số đặc trưng, loại scaler, ngưỡng, số dòng mỗi tập; file `metrics.json` và `metadata.json` |
-| `logistic_regression` (run con) | Siêu tham số; ROC-AUC, PR-AUC, Precision, Recall, F1 và 4 ô ma trận nhầm lẫn trên valid/test; mô hình |
-| `lightgbm` (run con) | Như trên, thêm `best_iteration` và learning curve loss/PR-AUC theo từng vòng boosting (`curve_*`) |
+| `training` (parent) | Data directory, preprocessing timestamp, feature count, scaler type, threshold, rows per split; `metrics.json` and `metadata.json` |
+| `logistic_regression` (child) | Hyper-parameters; ROC-AUC, PR-AUC, precision, recall, F1 and the 4 confusion-matrix cells on valid/test; the model |
+| `lightgbm` (child) | Same as above, plus `best_iteration` and per-round loss/PR-AUC learning curves (`curve_*`) |
 
-Pipeline LightGBM (scaler + mô hình) được đăng ký vào Model Registry với tên **`credit-fraud-lightgbm`**, nhận đặc trưng thô.
+The LightGBM pipeline (scaler + model) is registered in the Model Registry as **`credit-fraud-lightgbm`** and accepts raw features.
 
 ```bash
-python -m src.train                                   # log vào sqlite:///mlflow.db
-python -m src.train --experiment-name thu-nghiem-moi  # experiment khác
-python -m src.train --no-mlflow                       # không log
-mlflow ui --backend-store-uri sqlite:///mlflow.db     # mở http://127.0.0.1:5000
+python -m src.train                                   # log to sqlite:///mlflow.db
+python -m src.train --experiment-name new-experiment  # use another experiment
+python -m src.train --no-mlflow                       # disable logging
+mlflow ui --backend-store-uri sqlite:///mlflow.db     # open http://127.0.0.1:5000
 ```
 
-Đổi nơi lưu bằng `--tracking-uri` hoặc biến môi trường `MLFLOW_TRACKING_URI`.
+Change the backend with `--tracking-uri` or the `MLFLOW_TRACKING_URI` environment variable.
 
 ## Serving API (FastAPI + ONNX Runtime)
 
-API nạp `models/fraud_pipeline.onnx` (scaler + LightGBM) và ngưỡng trong `models/metrics.json`. Đầu vào là giao dịch **chưa chuẩn hóa**: `V1`–`V28` và `Amount`; pipeline ONNX tự chuẩn hóa giống lúc train.
+The API loads `models/fraud_pipeline.onnx` (scaler + LightGBM) and the decision threshold from `models/metrics.json`. Inputs are **unscaled** transactions (`V1`–`V28` and `Amount`); the ONNX pipeline applies the same scaling used in training.
 
 ```bash
-uvicorn src.serve:app --host 0.0.0.0 --port 8000   # tài liệu: http://localhost:8000/docs
+uvicorn src.serve:app --host 0.0.0.0 --port 8000   # docs: http://localhost:8000/docs
 ```
 
-| Method | Endpoint | Mô tả |
+| Method | Endpoint | Description |
 | :--- | :--- | :--- |
-| GET | `/health` | Trạng thái API và mô hình đã được nạp hay chưa |
-| GET | `/model-info` | Tên mô hình, thời điểm train, ngưỡng, danh sách đặc trưng, chỉ số trên tập test |
-| POST | `/predict` | Dự đoán một giao dịch |
-| POST | `/predict/batch` | Dự đoán tối đa 1000 giao dịch mỗi lần |
+| GET | `/health` | API status and whether the model is loaded |
+| GET | `/model-info` | Model name, training time, threshold, feature list, test metrics |
+| POST | `/predict` | Score a single transaction |
+| POST | `/predict/batch` | Score up to 1000 transactions per request |
 
-Ví dụ phản hồi của `/predict`:
+Example `/predict` response:
 
 ```json
 { "fraud_probability": 0.0013, "is_fraud": false, "threshold": 0.5 }
 ```
 
-Đầu vào sai kiểu, thiếu trường, thừa trường, `NaN`/`inf` hoặc `Amount` âm bị từ chối với mã `422`. Nếu chưa có mô hình, API vẫn chạy và trả `503` cho các endpoint dự đoán. Đổi thư mục mô hình bằng biến môi trường `MODEL_DIR`.
-
-
+Wrong types, missing or extra fields, `NaN`/`inf` values or a negative `Amount` are rejected with `422`. If no model is available, the API still starts and returns `503` on prediction endpoints. Set the model directory with the `MODEL_DIR` environment variable.

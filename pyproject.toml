@@ -9,7 +9,7 @@ description = "Credit Card Fraud Detection pipeline and ONNX FastAPI serving ser
 readme = "README.md"
 requires-python = ">=3.11"
 
-# Mặc định chỉ cài các gói tối giản cho image "serve" (ONNX Runtime + FastAPI)
+# Default install: minimal runtime for the "serve" image (ONNX Runtime + FastAPI)
 dependencies = [
     "numpy>=2.0.0",
     "fastapi>=0.115.0",
@@ -18,21 +18,22 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-# Image "train": tiền xử lý, huấn luyện, export ONNX, MLflow tracking & vẽ biểu đồ
+# "train" image: preprocessing, training, ONNX export, MLflow tracking
 train = [
     "pandas>=2.2.0",
     "scikit-learn>=1.5.0",
     "lightgbm>=4.7.0",
     "mlflow>=3.0.0",
-    "matplotlib>=3.8.0",
     "skl2onnx>=1.17.0",
     "onnxmltools>=1.12.0",
+    "pyyaml>=6.0",
 ]
 
-# Môi trường phát triển & kiểm thử local
+# Local development & testing
 dev = [
     "pytest>=8.0.0",
     "httpx>=0.27.0",
+    "matplotlib>=3.8.0",
 ]
 
 [tool.setuptools.packages.find]

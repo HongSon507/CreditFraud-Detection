@@ -1,0 +1,23 @@
+# Add patterns of files dvc should ignore, which improves performance.
+# Learn more at https://dvc.org/doc/user-guide/project-structure/dvcignore-files
+
+# Virtual environments & Python caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+
+# Local MLflow tracking stores
+mlflow.db
+mlruns/
+mlartifacts/
+mlflow-docker/
+
+# CI, IDE & local assistant directories
+.github/
+.vscode/
+.idea/
+.claude/

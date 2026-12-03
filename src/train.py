@@ -10,6 +10,7 @@ which takes raw, unscaled features, and logs every run to MLflow.
 Usage:
     python -m src.train
     python -m src.train --processed-dir data/processed --output-dir models
+    python -m src.train --params-file params.yaml
     python -m src.train --no-mlflow
     mlflow ui --backend-store-uri sqlite:///mlflow.db
 """
@@ -27,6 +28,7 @@ from typing import Any
 import lightgbm as lgb
 import numpy as np
 import pandas as pd
+import yaml
 from sklearn.base import ClassifierMixin
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import (
@@ -45,6 +47,7 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_PROCESSED_DIR = Path("data/processed")
 DEFAULT_OUTPUT_DIR = Path("models")
+DEFAULT_PARAMS_FILE = Path("params.yaml")
 DEFAULT_THRESHOLD = 0.5
 DEFAULT_SEED = 42
 SPLIT_NAMES = ("train", "valid", "test")
@@ -69,6 +72,36 @@ LIGHTGBM_PARAMS: dict[str, Any] = {
     "verbose": -1,
 }
 EARLY_STOPPING_ROUNDS = 50
+ALLOWED_TRAIN_KEYS = frozenset(
+    {"threshold", "seed", "early_stopping_rounds", "logistic_regression", "lightgbm"}
+)
+
+
+def load_train_params(
+    params_file: Path | None = DEFAULT_PARAMS_FILE,
+    *,
+    missing_ok: bool = True,
+) -> dict[str, Any]:
+    """Load the ``train`` section from params.yaml, or return {} when absent."""
+    if params_file is None:
+        return {}
+    if not params_file.exists():
+        if missing_ok:
+            return {}
+        raise FileNotFoundError(f"Params file not found: {params_file}")
+    content = yaml.safe_load(params_file.read_text(encoding="utf-8")) or {}
+    if not isinstance(content, dict):
+        raise ValueError(f"{params_file} must be a YAML mapping at the root level")
+    train_section = content.get("train") or {}
+    if not isinstance(train_section, dict):
+        raise ValueError(f"The 'train' section in {params_file} must be a YAML mapping")
+    unknown = sorted(set(train_section) - ALLOWED_TRAIN_KEYS)
+    if unknown:
+        raise ValueError(
+            f"Khóa không hợp lệ trong mục 'train' của {params_file}: {unknown}. "
+            f"Các khóa được phép: {sorted(ALLOWED_TRAIN_KEYS)}"
+        )
+    return train_section
 
 
 # --------------------------------------------------------------------------- #
@@ -79,13 +112,13 @@ def load_metadata(processed_dir: Path) -> dict[str, Any]:
     path = processed_dir / "metadata.json"
     if not path.exists():
         raise FileNotFoundError(
-            f"Không tìm thấy {path}. Hãy chạy bước tiền xử lý trước: "
+            f"{path} not found. Run the preprocessing step first: "
             "python -m src.preprocess"
         )
     metadata = json.loads(path.read_text(encoding="utf-8"))
     for key in ("feature_columns", "target_column"):
         if key not in metadata:
-            raise ValueError(f"metadata.json thiếu khóa bắt buộc: '{key}'")
+            raise ValueError(f"metadata.json is missing required key: '{key}'")
     return metadata
 
 
@@ -95,13 +128,13 @@ def load_split(
     """Load one split and return (X, y) with columns validated."""
     path = processed_dir / f"{split}.csv"
     if not path.exists():
-        raise FileNotFoundError(f"Không tìm thấy tập '{split}' tại {path}")
+        raise FileNotFoundError(f"Split '{split}' not found at {path}")
     df = pd.read_csv(path)
     missing = [col for col in [*features, target] if col not in df.columns]
     if missing:
-        raise ValueError(f"Tập '{split}' thiếu cột: {missing}")
+        raise ValueError(f"Split '{split}' is missing columns: {missing}")
     if df.empty:
-        raise ValueError(f"Tập '{split}' rỗng")
+        raise ValueError(f"Split '{split}' is empty")
     return df[features], df[target].astype(int)
 
 
@@ -120,9 +153,15 @@ def load_all_splits(
 # --------------------------------------------------------------------------- #
 # Models
 # --------------------------------------------------------------------------- #
-def train_logistic(X: pd.DataFrame, y: pd.Series, seed: int) -> LogisticRegression:
+def train_logistic(
+    X: pd.DataFrame,
+    y: pd.Series,
+    seed: int,
+    params: dict[str, Any] | None = None,
+) -> LogisticRegression:
     """Baseline. Features are already scaled by the preprocessing step."""
-    model = LogisticRegression(**LOGISTIC_PARAMS, random_state=seed)
+    merged = {**LOGISTIC_PARAMS, **(params or {})}
+    model = LogisticRegression(**merged, random_state=seed)
     return model.fit(X, y)
 
 
@@ -132,6 +171,8 @@ def train_lightgbm(
     X_valid: pd.DataFrame,
     y_valid: pd.Series,
     seed: int,
+    params: dict[str, Any] | None = None,
+    early_stopping_rounds: int = EARLY_STOPPING_ROUNDS,
 ) -> lgb.LGBMClassifier:
     """LightGBM with early stopping on the validation set.
 
@@ -139,7 +180,8 @@ def train_lightgbm(
     train and valid curves for overfitting checks. LightGBM recognises it as the
     training data, so early stopping only watches the valid set.
     """
-    model = lgb.LGBMClassifier(**LIGHTGBM_PARAMS, random_state=seed)
+    merged = {**LIGHTGBM_PARAMS, **(params or {})}
+    model = lgb.LGBMClassifier(**merged, random_state=seed)
     return model.fit(
         X_train,
         y_train,
@@ -148,7 +190,7 @@ def train_lightgbm(
         eval_names=("train", "valid"),
         eval_metric=["binary_logloss", "average_precision"],
         callbacks=[
-            lgb.early_stopping(EARLY_STOPPING_ROUNDS, verbose=False),
+            lgb.early_stopping(early_stopping_rounds, verbose=False),
             lgb.log_evaluation(period=0),
         ],
     )
@@ -196,7 +238,7 @@ def load_scaler(processed_dir: Path, metadata: dict[str, Any]) -> Any | None:
         return None
     path = processed_dir / Path(artifact).name
     if not path.exists():
-        raise FileNotFoundError(f"metadata.json trỏ tới scaler {path} nhưng file không tồn tại")
+        raise FileNotFoundError(f"metadata.json points to scaler {path} but the file does not exist")
     with path.open("rb") as f:
         return pickle.load(f)  # trusted artifact produced by src.preprocess
 
@@ -273,20 +315,25 @@ def _build_report(
     processed_dir: Path,
     threshold: float,
     seed: int,
+    logistic_params: dict[str, Any] | None = None,
+    lightgbm_params: dict[str, Any] | None = None,
+    early_stopping_rounds: int = EARLY_STOPPING_ROUNDS,
 ) -> dict[str, Any]:
     features = list(metadata["feature_columns"])
+    merged_logistic = {**LOGISTIC_PARAMS, **(logistic_params or {})}
+    merged_lightgbm = {**LIGHTGBM_PARAMS, **(lightgbm_params or {})}
     return {
         "created_at_utc": datetime.now(timezone.utc).isoformat(),
         "processed_dir": str(processed_dir.as_posix()),
         "feature_columns": features,
         "seed": seed,
         "params": {
-            "logistic_regression": {**LOGISTIC_PARAMS, "seed": seed},
+            "logistic_regression": {**merged_logistic, "seed": seed},
             "lightgbm": {
-                **LIGHTGBM_PARAMS,
+                **merged_lightgbm,
                 "seed": seed,
                 "best_iteration": int(models["lightgbm"].best_iteration_ or 0),
-                "early_stopping_rounds": EARLY_STOPPING_ROUNDS,
+                "early_stopping_rounds": early_stopping_rounds,
             },
         },
         "metrics": {
@@ -332,31 +379,68 @@ def _raw_example(X: pd.DataFrame, scaler: Any | None) -> pd.DataFrame:
 def run_training(
     processed_dir: Path = DEFAULT_PROCESSED_DIR,
     output_dir: Path = DEFAULT_OUTPUT_DIR,
-    threshold: float = DEFAULT_THRESHOLD,
-    seed: int = DEFAULT_SEED,
+    threshold: float | None = None,
+    seed: int | None = None,
     tracking_uri: str | None = None,
     experiment_name: str = DEFAULT_EXPERIMENT_NAME,
     artifact_location: str | None = None,
+    params_file: Path | None = DEFAULT_PARAMS_FILE,
+    logistic_params: dict[str, Any] | None = None,
+    lightgbm_params: dict[str, Any] | None = None,
+    early_stopping_rounds: int | None = None,
 ) -> dict[str, Any]:
     """Train, evaluate, save artifacts and (when tracking_uri is set) log to MLflow."""
-    if not 0.0 < threshold < 1.0:
-        raise ValueError(f"threshold phải nằm trong (0, 1), nhận được {threshold}")
+    file_params = load_train_params(
+        params_file, missing_ok=(params_file == DEFAULT_PARAMS_FILE)
+    )
+    resolved_threshold = float(
+        threshold if threshold is not None else file_params.get("threshold", DEFAULT_THRESHOLD)
+    )
+    resolved_seed = int(seed if seed is not None else file_params.get("seed", DEFAULT_SEED))
+    resolved_early_stopping = int(
+        early_stopping_rounds
+        if early_stopping_rounds is not None
+        else file_params.get("early_stopping_rounds", EARLY_STOPPING_ROUNDS)
+    )
+    merged_logistic = {**(file_params.get("logistic_regression") or {}), **(logistic_params or {})}
+    merged_lightgbm = {**(file_params.get("lightgbm") or {}), **(lightgbm_params or {})}
+
+    if not 0.0 < resolved_threshold < 1.0:
+        raise ValueError(f"threshold must be in (0, 1), got {resolved_threshold}")
 
     splits, metadata = load_all_splits(processed_dir)
     scaler = load_scaler(processed_dir, metadata)
     X_train, y_train = splits["train"]
     X_valid, y_valid = splits["valid"]
-    logger.info("Đã tải dữ liệu: train=%d, valid=%d, test=%d",
+    logger.info("Loaded data: train=%d, valid=%d, test=%d",
                 len(y_train), len(y_valid), len(splits["test"][1]))
 
-    logger.info("Đang train Logistic Regression (baseline)...")
-    logistic = train_logistic(X_train, y_train, seed)
-    logger.info("Đang train LightGBM...")
-    lightgbm_model = train_lightgbm(X_train, y_train, X_valid, y_valid, seed)
+    logger.info("Training Logistic Regression (baseline)...")
+    logistic = train_logistic(X_train, y_train, resolved_seed, merged_logistic)
+    logger.info("Training LightGBM...")
+    lightgbm_model = train_lightgbm(
+        X_train,
+        y_train,
+        X_valid,
+        y_valid,
+        resolved_seed,
+        merged_lightgbm,
+        resolved_early_stopping,
+    )
 
     models = {"logistic_regression": logistic, "lightgbm": lightgbm_model}
     pipelines = {name: build_pipeline(scaler, model) for name, model in models.items()}
-    report = _build_report(models, splits, metadata, processed_dir, threshold, seed)
+    report = _build_report(
+        models,
+        splits,
+        metadata,
+        processed_dir,
+        resolved_threshold,
+        resolved_seed,
+        logistic_params=merged_logistic,
+        lightgbm_params=merged_lightgbm,
+        early_stopping_rounds=resolved_early_stopping,
+    )
     artifacts = save_artifacts(models, report, output_dir, pipelines[SERVING_MODEL_NAME])
 
     if tracking_uri is None:
@@ -366,7 +450,7 @@ def run_training(
         report=report,
         pipelines=pipelines,
         X_example_raw=_raw_example(X_valid, scaler),
-        data_params=_data_params(metadata, splits, processed_dir, threshold),
+        data_params=_data_params(metadata, splits, processed_dir, resolved_threshold),
         artifact_paths=[output_dir / "metrics.json", processed_dir / "metadata.json"],
         tracking_uri=tracking_uri,
         experiment_name=experiment_name,
@@ -401,12 +485,12 @@ def format_confusion_matrices(report: dict[str, Any]) -> str:
                 "\n".join(
                     [
                         f"{model_name} | {split} | threshold={m['threshold']}",
-                        f"{'':<16}{'pred hợp lệ':>14}{'pred gian lận':>16}",
-                        f"{'thật hợp lệ':<16}{cm['tn']:>14,}{cm['fp']:>16,}",
-                        f"{'thật gian lận':<16}{cm['fn']:>14,}{cm['tp']:>16,}",
-                        f"Bỏ sót gian lận (FN): {cm['fn']:,}/{cm['fn'] + cm['tp']:,}"
-                        f" | Báo nhầm (FP): {cm['fp']:,}/{cm['fp'] + cm['tn']:,}"
-                        f" | Tổng: {total:,}",
+                        f"{'':<16}{'pred legit':>14}{'pred fraud':>16}",
+                        f"{'actual legit':<16}{cm['tn']:>14,}{cm['fp']:>16,}",
+                        f"{'actual fraud':<16}{cm['fn']:>14,}{cm['tp']:>16,}",
+                        f"Missed fraud (FN): {cm['fn']:,}/{cm['fn'] + cm['tp']:,}"
+                        f" | False alarms (FP): {cm['fp']:,}/{cm['fp'] + cm['tn']:,}"
+                        f" | Total: {total:,}",
                     ]
                 )
             )
@@ -415,25 +499,28 @@ def format_confusion_matrices(report: dict[str, Any]) -> str:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Train Logistic Regression (baseline) và LightGBM."
+        description="Train Logistic Regression (baseline) and LightGBM."
     )
     parser.add_argument("--processed-dir", type=Path, default=DEFAULT_PROCESSED_DIR,
-                        help="Thư mục chứa train/valid/test.csv và metadata.json.")
+                        help="Directory containing train/valid/test.csv and metadata.json.")
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR,
-                        help="Thư mục lưu mô hình và metrics.json.")
-    parser.add_argument("--threshold", type=float, default=DEFAULT_THRESHOLD,
-                        help="Ngưỡng xác suất để gán nhãn gian lận.")
-    parser.add_argument("--seed", type=int, default=DEFAULT_SEED, help="Random seed.")
+                        help="Directory to save models and metrics.json.")
+    parser.add_argument("--params-file", type=Path, default=DEFAULT_PARAMS_FILE,
+                        help="YAML file with training params (default: params.yaml).")
+    parser.add_argument("--threshold", type=float, default=None,
+                        help="Probability threshold for labeling fraud (overrides params.yaml).")
+    parser.add_argument("--seed", type=int, default=None,
+                        help="Random seed (overrides params.yaml).")
     parser.add_argument("--tracking-uri", default=None,
-                        help="MLflow tracking URI. Mặc định: MLFLOW_TRACKING_URI "
-                             "hoặc sqlite:///mlflow.db.")
+                        help="MLflow tracking URI. Default: MLFLOW_TRACKING_URI "
+                             "or sqlite:///mlflow.db.")
     parser.add_argument("--experiment-name", default=DEFAULT_EXPERIMENT_NAME,
-                        help="Tên experiment trong MLflow.")
+                        help="MLflow experiment name.")
     parser.add_argument("--artifact-location", default=None,
-                        help="Nơi lưu artifact khi tạo experiment MLflow mới "
-                             "(đường dẫn hoặc URI). Mặc định do MLflow quyết định.")
+                        help="Artifact location when creating a new MLflow experiment "
+                             "(path or URI). Defaults to MLflow's choice.")
     parser.add_argument("--no-mlflow", action="store_true",
-                        help="Không log run lên MLflow.")
+                        help="Do not log the run to MLflow.")
     return parser.parse_args()
 
 
@@ -449,18 +536,19 @@ def main() -> None:
         tracking_uri=tracking_uri,
         experiment_name=args.experiment_name,
         artifact_location=args.artifact_location,
+        params_file=args.params_file,
     )
     print(format_summary(report))
-    print("\nMa trận nhầm lẫn (hàng = nhãn thật, cột = dự đoán):\n")
+    print("\nConfusion matrices (rows = true label, columns = predicted):\n")
     print(format_confusion_matrices(report))
-    print(f"\nĐã lưu: {report['artifacts']}")
+    print(f"\nSaved: {report['artifacts']}")
     if "mlflow" in report:
         info = report["mlflow"]
         print(
             f"\nMLflow: experiment '{info['experiment_name']}', run {info['parent_run_id']}, "
             f"model '{info['registered_model']}' "
             f"v{info['runs']['lightgbm']['registered_version']}"
-            f"\nXem: mlflow ui --backend-store-uri {info['tracking_uri']}"
+            f"\nView: mlflow ui --backend-store-uri {info['tracking_uri']}"
         )
 
 

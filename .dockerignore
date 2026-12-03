@@ -5,7 +5,7 @@ __pycache__/
 .pytest_cache/
 .ruff_cache/
 
-# Tách biệt dữ liệu & model artifacts khỏi Docker build context 
+# Keep data & model artifacts out of the Docker build context
 data/
 models/
 *.csv
