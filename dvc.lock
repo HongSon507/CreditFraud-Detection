@@ -1,0 +1,119 @@
+schema: '2.0'
+stages:
+  preprocess:
+    cmd: python -m src.preprocess --input data/creditcard_2023.csv --output-dir 
+      data/processed --dedup-mode pca --scaler standard --train-size 0.7 
+      --val-size 0.15 --test-size 0.15 --seed 42
+    deps:
+    - path: data/creditcard_2023.csv
+      hash: md5
+      md5: b1c6624064979ef18be049a35d956ad6
+      size: 324805985
+    - path: src/preprocess.py
+      hash: md5
+      md5: 117889db48a9d5c1501933805fe11ca1
+      size: 16105
+    params:
+      params.yaml:
+        preprocess:
+          input: data/creditcard_2023.csv
+          output_dir: data/processed
+          dedup_mode: pca
+          scaler: standard
+          train_size: 0.7
+          val_size: 0.15
+          test_size: 0.15
+          seed: 42
+    outs:
+    - path: data/processed/metadata.json
+      hash: md5
+      md5: 2b439ac5c5442b12ae599d55f97c4cac
+      size: 2525
+    - path: data/processed/scaler.pkl
+      hash: md5
+      md5: 80b6689eaa82dc9a080f0f48a3bb058a
+      size: 1390
+    - path: data/processed/test.csv
+      hash: md5
+      md5: e188e233d0f574039fc773e793c52e43
+      size: 47626696
+    - path: data/processed/train.csv
+      hash: md5
+      md5: 5a37d0507909728edb8ea1044391a72f
+      size: 222245351
+    - path: data/processed/valid.csv
+      hash: md5
+      md5: 26a2572efa015542d772f5251b86e03c
+      size: 47625605
+  train:
+    cmd: python -m src.train --processed-dir data/processed --output-dir models 
+      --params-file params.yaml
+    deps:
+    - path: data/processed/metadata.json
+      hash: md5
+      md5: 2b439ac5c5442b12ae599d55f97c4cac
+      size: 2525
+    - path: data/processed/scaler.pkl
+      hash: md5
+      md5: 80b6689eaa82dc9a080f0f48a3bb058a
+      size: 1390
+    - path: data/processed/test.csv
+      hash: md5
+      md5: e188e233d0f574039fc773e793c52e43
+      size: 47626696
+    - path: data/processed/train.csv
+      hash: md5
+      md5: 5a37d0507909728edb8ea1044391a72f
+      size: 222245351
+    - path: data/processed/valid.csv
+      hash: md5
+      md5: 26a2572efa015542d772f5251b86e03c
+      size: 47625605
+    - path: src/tracking.py
+      hash: md5
+      md5: 0169976110ba4dd088a7dfd754aee0f5
+      size: 5982
+    - path: src/train.py
+      hash: md5
+      md5: 078225b54c818914d9122bb956c82808
+      size: 21535
+    params:
+      params.yaml:
+        train:
+          threshold: 0.5
+          seed: 42
+          early_stopping_rounds: 50
+          logistic_regression:
+            max_iter: 1000
+            solver: lbfgs
+            class_weight: balanced
+          lightgbm:
+            n_estimators: 2000
+            learning_rate: 0.05
+            num_leaves: 63
+            subsample: 0.8
+            subsample_freq: 1
+            colsample_bytree: 0.8
+            class_weight: balanced
+            verbose: -1
+    outs:
+    - path: models/fraud_pipeline.onnx
+      hash: md5
+      md5: e172e972820625e3e2e9fd624b6ee630
+      size: 984691
+    - path: models/fraud_pipeline.pkl
+      hash: md5
+      md5: 0de217ccc4109e16a2b2a684744cc6d8
+      size: 1510837
+    - path: models/lightgbm.pkl
+      hash: md5
+      md5: 6e46a34386cd0c3e565eaeccbd9cb4d5
+      size: 1509463
+    - path: models/logistic_regression.pkl
+      hash: md5
+      md5: aceced8709dc7dfdfa55fd4d96261bed
+      size: 1219
+    - path: models/metrics.json
+      hash: md5
+      md5: 27a48809f193b8195085c97bc8ad88c4
+      size: 3455
