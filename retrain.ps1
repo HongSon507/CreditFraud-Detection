@@ -41,7 +41,12 @@ try {
     $Python = if (Test-Path ".\.venv\Scripts\python.exe") { ".\.venv\Scripts\python.exe" } else { "python" }
     $Dvc    = if (Test-Path ".\.venv\Scripts\dvc.exe")    { ".\.venv\Scripts\dvc.exe" }    else { "dvc" }
 
-    $TargetCsv = "data\creditcard_2023.csv"
+    $InputPath = (& $Python -c "import yaml; print(yaml.safe_load(open('params.yaml', encoding='utf-8'))['preprocess']['input'])").Trim()
+    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($InputPath)) {
+        throw "Could not read preprocess.input from params.yaml."
+    }
+    $TargetCsv = $InputPath -replace '/', '\'
+    $TargetDvc = "$InputPath.dvc"
 
     if ($DataFile -ne "") {
         if (-not (Test-Path $DataFile)) {
@@ -87,19 +92,19 @@ try {
         & $Dvc push
         if ($LASTEXITCODE -ne 0) { throw "dvc push failed." }
 
-        git add "data/creditcard_2023.csv.dvc" "params.yaml" "dvc.lock"
+        git add $TargetDvc "params.yaml" "dvc.lock"
     }
     else {
         Write-Host "==> Pushing raw dataset to GCS remote ..."
-        & $Dvc push "data/creditcard_2023.csv.dvc"
+        & $Dvc push $TargetDvc
         if ($LASTEXITCODE -ne 0) { throw "dvc push failed." }
 
-        git add "data/creditcard_2023.csv.dvc" "params.yaml"
+        git add $TargetDvc "params.yaml"
     }
 
     git diff --cached --quiet
     if ($LASTEXITCODE -eq 0) {
-        Write-Host "==> No changes detected in data/creditcard_2023.csv.dvc or params.yaml."
+        Write-Host "==> No changes detected in $TargetDvc or params.yaml."
         Write-Host "    To force a cloud retrain anyway, trigger 'Retrain Model (CT)' in GitHub Actions."
         return
     }

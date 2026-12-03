@@ -98,6 +98,31 @@ docker run --rm -p 8000:8000 -v "${PWD}/models:/app/models:ro" credit-fraud:serv
 
 The train container does not share the host `mlflow.db`, because the artifact paths stored there point to host locations. With an MLflow tracking server, pass `-e MLFLOW_TRACKING_URI=http://<host>:5000` so every run logs to the same place.
 
+#### Docker Compose
+
+`docker-compose.yml` runs the whole stack with one command:
+
+| Service | Image | Port | Purpose |
+| :--- | :--- | :--- | :--- |
+| `mlflow` | `ghcr.io/mlflow/mlflow` | 5000 | Tracking server and artifact store (named volume `mlflow-data`) |
+| `api` | `credit-fraud:serve` | 8000 | FastAPI + ONNX Runtime, reads `./models` read-only |
+| `train` | `credit-fraud:train` | - | One-off training job (profile `train`, not started by `up`), logs to the `mlflow` service |
+
+```bash
+docker compose up -d --build        # build and start mlflow and api
+# MLflow UI: http://localhost:5000   API docs: http://localhost:8000/docs
+
+docker compose --profile train build train                 # build the train image (skipped by a plain `build`)
+docker compose run --rm train                              # train (needs data/processed)
+docker compose run --rm train python -m src.preprocess     # preprocess first if needed
+docker compose restart api           # reload the model after retraining
+
+docker compose down                  # stop containers, keep MLflow history
+docker compose down -v               # WARNING: also deletes the mlflow-data volume (all runs)
+```
+
+Data and model versioning stay on the host: use `dvc repro` for the reproducible pipeline. The compose `train` service is meant for logging runs into the shared MLflow server; it writes to `./data` and `./models` like the local run does.
+
 ## Experiment Tracking (MLflow, local)
 
 Each `python -m src.train` run is logged to MLflow, stored in `mlflow.db` (SQLite) and `mlruns/` (artifacts). Neither is committed to Git.

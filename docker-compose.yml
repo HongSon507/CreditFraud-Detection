@@ -1,0 +1,68 @@
+# Local stack: MLflow tracking server + serving API (+ on-demand training job).
+#
+#   docker compose up -d                  # start mlflow (5000) and api (8000)
+#   docker compose run --rm train         # train and log to the shared MLflow server
+#   docker compose run --rm train python -m src.preprocess
+#   docker compose restart api            # reload models/ after retraining
+#   docker compose down                   # stop; add -v to also delete MLflow history
+
+services:
+  mlflow:
+    # Keep this tag in sync with the mlflow version installed in the train image.
+    image: ghcr.io/mlflow/mlflow:v3.18.0
+    command: >
+      mlflow server
+      --host 0.0.0.0
+      --port 5000
+      --backend-store-uri sqlite:////mlflow/mlflow.db
+      --artifacts-destination /mlflow/artifacts
+      --serve-artifacts
+      --allowed-hosts "localhost:5000,127.0.0.1:5000,mlflow:5000"
+    ports:
+      - "5000:5000"
+    volumes:
+      - mlflow-data:/mlflow
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:5000/health', timeout=4).status == 200 else 1)"
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+    restart: unless-stopped
+
+  api:
+    build:
+      context: .
+      target: serve
+    image: credit-fraud:serve
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./models:/app/models:ro
+    restart: unless-stopped
+
+  train:
+    build:
+      context: .
+      target: train
+    image: credit-fraud:train
+    profiles: ["train"]  # not started by `docker compose up`
+    depends_on:
+      mlflow:
+        condition: service_healthy
+    environment:
+      MLFLOW_TRACKING_URI: http://mlflow:5000
+      MLFLOW_DISABLE_AGENT_HINT: "1"
+    volumes:
+      - ./data:/app/data
+      - ./models:/app/models
+      - ./params.yaml:/app/params.yaml:ro
+    # No --artifact-location: the MLflow server stores artifacts (--serve-artifacts).
+    command: ["python", "-m", "src.train", "--params-file", "params.yaml"]
+
+volumes:
+  mlflow-data:

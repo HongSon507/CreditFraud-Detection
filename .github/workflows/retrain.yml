@@ -10,7 +10,8 @@
 #   4. Reproduce the DVC pipeline (dvc repro: preprocess -> train).
 #   5. Upload the run's MLflow store (mlflow.db + mlruns/) as a workflow artifact.
 #   6. Run the model quality gate (python -m src.gate). Abort on failure.
-#   7. Push new DVC artifacts to gs://<bucket>/dvc and commit dvc.lock.
+#   7. Push new DVC artifacts to gs://<bucket>/dvc, publish serving artifacts
+#      to gs://<MODEL_BUCKET>/ (when configured), and commit dvc.lock.
 
 name: Retrain Model (CT)
 
@@ -72,8 +73,11 @@ jobs:
 
       - name: Pull cached DVC artifacts & snapshot previous metrics
         run: |
-          # Raw dataset is mandatory: fail loudly here if missing from GCS or auth fails.
-          dvc pull data/creditcard_2023.csv.dvc
+          # Raw dataset is mandatory: read preprocess.input from params.yaml so switching
+          # datasets (e.g. creditcard.csv, creditcard_messy.csv) pulls the right .dvc pointer.
+          INPUT_FILE=$(python -c "import yaml; print(yaml.safe_load(open('params.yaml', encoding='utf-8'))['preprocess']['input'])")
+          echo "Pulling raw dataset: ${INPUT_FILE}.dvc"
+          dvc pull "${INPUT_FILE}.dvc"
           # Pull any previously cached stage outputs (allowed to be missing on first run).
           dvc pull dvc.yaml --allow-missing
           # Snapshot the previous production model (champion) before dvc repro overwrites it.
@@ -117,6 +121,16 @@ jobs:
 
       - name: Push DVC artifacts to GCS
         run: dvc push
+
+      - name: Set up Google Cloud SDK (for serving bucket publish)
+        if: vars.MODEL_BUCKET != ''
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: Publish promoted serving artifacts to GCS
+        if: vars.MODEL_BUCKET != ''
+        run: |
+          gcloud storage cp models/fraud_pipeline.onnx models/metrics.json "gs://${{ vars.MODEL_BUCKET }}/"
+          echo "Published fraud_pipeline.onnx and metrics.json to gs://${{ vars.MODEL_BUCKET }}/"
 
       - name: Commit updated dvc.lock
         run: |

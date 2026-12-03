@@ -7,7 +7,6 @@ serving artifact before promoting the model to DVC remote / cloud storage:
 2. Adaptive sanity floors on the serving model's metrics: ROC-AUC, recall and
    PR-AUC skill ((PR-AUC - p) / (1 - p) >= ``min_pr_auc_skill``, where p is the
    fraud prevalence of the split, i.e. the PR-AUC of a random classifier).
-   of what a random classifier scores on the same split).
 3. Serving model beats or matches the internal Logistic Regression baseline on
    PR-AUC and F1 (same dataset, so the comparison is valid).
 4. Champion/challenger: when ``--champion-dir`` (previous production
