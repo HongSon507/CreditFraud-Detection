@@ -17,3 +17,15 @@ mlflow.db
 mlruns/
 mlartifacts/
 mlflow-docker/
+
+# Terraform (keep infra/.terraform.lock.hcl committed)
+infra/.terraform/
+*.tfstate
+*.tfstate.*
+crash.log
+*.tfvars
+!*.tfvars.example
+
+# Monitoring outputs
+logs/
+reports/drift/

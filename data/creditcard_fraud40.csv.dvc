@@ -1,0 +1,5 @@
+outs:
+- md5: aa1789cbcfaaaa04d330b75837b34537
+  size: 270704090
+  hash: md5
+  path: creditcard_fraud40.csv

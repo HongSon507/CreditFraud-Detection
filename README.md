@@ -106,6 +106,8 @@ The train container does not share the host `mlflow.db`, because the artifact pa
 | :--- | :--- | :--- | :--- |
 | `mlflow` | `ghcr.io/mlflow/mlflow` | 5000 | Tracking server and artifact store (named volume `mlflow-data`) |
 | `api` | `credit-fraud:serve` | 8000 | FastAPI + ONNX Runtime, reads `./models` read-only |
+| `prometheus` | `prom/prometheus` | 9090 | Scrapes `api:8000/metrics` every 15s (named volume `prometheus-data`) |
+| `grafana` | `grafana/grafana` | 3000 | Provisioned "Fraud API Monitoring" dashboard (named volume `grafana-data`) |
 | `train` | `credit-fraud:train` | - | One-off training job (profile `train`, not started by `up`), logs to the `mlflow` service |
 
 ```bash
@@ -166,3 +168,25 @@ Example `/predict` response:
 ```
 
 Wrong types, missing or extra fields, `NaN`/`inf` values or a negative `Amount` are rejected with `422`. If no model is available, the API still starts and returns `503` on prediction endpoints. Set the model directory with the `MODEL_DIR` environment variable.
+
+## Monitoring
+
+```text
+API  --/metrics-->  Prometheus (:9090)  -->  Grafana (:3000)       operational health
+API  --PREDICTION_LOG_PATH-->  logs/predictions.jsonl  -->  python -m src.monitor   data drift
+```
+
+**Operational metrics.** The API exposes Prometheus metrics at `GET /metrics`: request count and latency (labelled by method, route template and status), predictions per class, the `fraud_probability` histogram, and `fraud_api_model_loaded` / `fraud_api_model_info`. With `docker compose up -d`:
+
+- Prometheus: http://localhost:9090 (target `fraud-api` under Status > Targets)
+- Grafana: http://localhost:3000, login `admin` / `admin` (override with `GF_SECURITY_ADMIN_PASSWORD`), dashboard **Fraud Detection > Fraud API Monitoring** (request rate, p95 latency, 4xx/5xx rate, predictions per class, fraud rate, probability distribution, model status).
+
+**Drift report.** When `PREDICTION_LOG_PATH` is set (compose sets it to `/app/logs/predictions.jsonl`, mounted at `./logs`), the API appends one JSON line per scored transaction. `src.monitor` compares the last `current_rows` logged transactions with the raw training features (`train.csv` inverted through `scaler.pkl`) using the per-feature Population Stability Index (PSI). A feature is flagged when PSI >= `psi_threshold` (0.2; below 0.1 is stable), and the dataset is flagged when at least `drift_share` (30%) of the features drift. Significance tests such as KS are intentionally not used: on thousands of rows they flag even tiny, harmless shifts. Thresholds live in the `monitor` section of `params.yaml`. Evidently was evaluated but cannot be imported on Python 3.14 with pandas 3, so PSI is implemented directly with numpy.
+
+```bash
+python -m src.monitor   # writes reports/drift/drift.json
+```
+
+Exit code: `0` no drift, `1` dataset drift, `2` error (for example a missing or empty log). A scheduled job can therefore run `python -m src.monitor || ./retrain.ps1`-style logic and start retraining only when drift is detected. `logs/` and `reports/drift/` are git-ignored. `src.monitor` needs the `train` extra (`pip install ".[train]"`).
+
+**Cloud Run.** Cloud Run provides built-in request, latency and instance metrics in the GCP console. `/metrics` is also served there, but Cloud Run has no Prometheus server by default and no persistent disk, so leave `PREDICTION_LOG_PATH` unset: the prediction log is disabled.

@@ -33,3 +33,9 @@ gate:
   min_recall: 0.50
   beat_baseline: true
   max_regression: 0.005
+
+monitor:
+  psi_threshold: 0.2   # feature drifted if PSI >= this (<0.1 stable, 0.1-0.2 moderate)
+  drift_share: 0.3     # dataset drifted if share of drifted features >= this
+  reference_rows: 20000
+  current_rows: 5000   # most recent rows of the prediction log

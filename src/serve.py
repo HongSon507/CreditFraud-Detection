@@ -9,7 +9,10 @@ Run locally:
     # docs: http://localhost:8000/docs
 
 Environment:
-    MODEL_DIR   directory holding fraud_pipeline.onnx and metrics.json (default: models)
+    MODEL_DIR            directory holding fraud_pipeline.onnx and metrics.json (default: models)
+    PREDICTION_LOG_PATH  optional JSONL file; one line per scored transaction (drift input)
+
+Prometheus metrics are exposed at GET /metrics.
 """
 
 from __future__ import annotations
@@ -17,16 +20,27 @@ from __future__ import annotations
 import json
 import logging
 import os
+import threading
+import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, Awaitable, Callable
 
 import numpy as np
 import onnxruntime as ort
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from prometheus_client import (
+    CONTENT_TYPE_LATEST,
+    CollectorRegistry,
+    Counter,
+    Gauge,
+    Histogram,
+    generate_latest,
+)
 from pydantic import BaseModel, ConfigDict, Field, create_model
 
 logger = logging.getLogger(__name__)
@@ -34,6 +48,9 @@ logger = logging.getLogger(__name__)
 DEFAULT_MODEL_DIR = Path("models")
 MAX_BATCH_SIZE = 1000
 FEATURE_COLUMNS = [f"V{i}" for i in range(1, 29)] + ["Amount"]
+METRICS_PATH = "/metrics"
+UNMATCHED_ROUTE = "unmatched"
+PROBABILITY_BUCKETS = (0.01, 0.05, 0.1, 0.25, 0.5, 0.75, 0.9, 0.95, 0.99, 1.0)
 
 
 # --------------------------------------------------------------------------- #
@@ -134,6 +151,89 @@ def predict(model: LoadedModel, transactions: list[BaseModel]) -> list[Predictio
 
 
 # --------------------------------------------------------------------------- #
+# Monitoring: Prometheus metrics and optional prediction log (input for drift reports)
+# --------------------------------------------------------------------------- #
+METRICS_REGISTRY = CollectorRegistry()
+HTTP_REQUESTS = Counter(
+    "fraud_api_http_requests_total",
+    "HTTP requests by method, route template and status code.",
+    ["method", "route", "status"],
+    registry=METRICS_REGISTRY,
+)
+HTTP_LATENCY = Histogram(
+    "fraud_api_http_request_duration_seconds",
+    "HTTP request latency in seconds.",
+    ["method", "route", "status"],
+    registry=METRICS_REGISTRY,
+)
+PREDICTIONS = Counter(
+    "fraud_api_predictions_total",
+    "Predictions served, by predicted class (fraud / legitimate).",
+    ["predicted_class"],
+    registry=METRICS_REGISTRY,
+)
+FRAUD_PROBABILITY = Histogram(
+    "fraud_api_fraud_probability",
+    "Distribution of predicted fraud probabilities.",
+    buckets=PROBABILITY_BUCKETS,
+    registry=METRICS_REGISTRY,
+)
+MODEL_LOADED = Gauge(
+    "fraud_api_model_loaded", "1 if the model is loaded, else 0.", registry=METRICS_REGISTRY
+)
+MODEL_INFO = Gauge(
+    "fraud_api_model_info",
+    "Loaded model metadata (value is always 1 when a model is loaded).",
+    ["model_name", "threshold", "created_at"],
+    registry=METRICS_REGISTRY,
+)
+
+_prediction_log_lock = threading.Lock()
+
+
+def _set_model_gauges(model: LoadedModel | None) -> None:
+    MODEL_INFO.clear()
+    MODEL_LOADED.set(0 if model is None else 1)
+    if model is not None:
+        MODEL_INFO.labels(
+            model_name=model.model_name,
+            threshold=str(model.threshold),
+            created_at=model.trained_at_utc,
+        ).set(1)
+
+
+def _write_prediction_log(
+    path: Path, model: LoadedModel, transactions: list[BaseModel], predictions: list[Prediction]
+) -> None:
+    ts = datetime.now(timezone.utc).isoformat()
+    lines = []
+    for txn, pred in zip(transactions, predictions):
+        record = {"ts": ts, **{col: getattr(txn, col) for col in model.feature_columns}}
+        record["fraud_probability"] = pred.fraud_probability
+        record["is_fraud"] = pred.is_fraud
+        lines.append(json.dumps(record))
+    with _prediction_log_lock:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write("\n".join(lines) + "\n")
+
+
+def _record_predictions(
+    model: LoadedModel, transactions: list[BaseModel], predictions: list[Prediction]
+) -> None:
+    """Update prediction metrics and append to PREDICTION_LOG_PATH if set; never raises."""
+    try:
+        for pred in predictions:
+            PREDICTIONS.labels(predicted_class="fraud" if pred.is_fraud else "legitimate").inc()
+            FRAUD_PROBABILITY.observe(pred.fraud_probability)
+        log_path = os.environ.get("PREDICTION_LOG_PATH")
+        if log_path:
+            _write_prediction_log(Path(log_path), model, transactions, predictions)
+    except Exception:
+        logger.exception("Failed to record predictions (monitoring only; request unaffected)")
+
+
+# --------------------------------------------------------------------------- #
 # App
 # --------------------------------------------------------------------------- #
 @asynccontextmanager
@@ -146,6 +246,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         # Keep the API up so /health can report the problem instead of crash-looping.
         app.state.model = None
         logger.error("Failed to load model: %s", exc)
+    _set_model_gauges(app.state.model)
     yield
 
 
@@ -155,6 +256,31 @@ app = FastAPI(
     description="Predicts fraud probability for credit card transactions (ONNX Runtime).",
     lifespan=lifespan,
 )
+
+
+@app.middleware("http")
+async def metrics_middleware(
+    request: Request, call_next: Callable[[Request], Awaitable[Response]]
+) -> Response:
+    """Count requests and time them, labelled by route template (not the raw path)."""
+    if request.url.path == METRICS_PATH:
+        return await call_next(request)
+    start = time.perf_counter()
+    status = 500
+    try:
+        response = await call_next(request)
+        status = response.status_code
+        return response
+    finally:
+        route = getattr(request.scope.get("route"), "path", UNMATCHED_ROUTE)
+        labels = {"method": request.method, "route": route, "status": str(status)}
+        HTTP_REQUESTS.labels(**labels).inc()
+        HTTP_LATENCY.labels(**labels).observe(time.perf_counter() - start)
+
+
+@app.get(METRICS_PATH, include_in_schema=False)
+def metrics() -> Response:
+    return Response(generate_latest(METRICS_REGISTRY), media_type=CONTENT_TYPE_LATEST)
 
 
 @app.exception_handler(RequestValidationError)
@@ -177,10 +303,12 @@ def _require_model(request: Request) -> LoadedModel:
 
 def _safe_predict(model: LoadedModel, transactions: list[BaseModel]) -> list[Prediction]:
     try:
-        return predict(model, transactions)
+        predictions = predict(model, transactions)
     except Exception:
         logger.exception("Prediction failed")
         raise HTTPException(status_code=500, detail="Internal error during prediction.") from None
+    _record_predictions(model, transactions, predictions)
+    return predictions
 
 
 @app.get("/health")

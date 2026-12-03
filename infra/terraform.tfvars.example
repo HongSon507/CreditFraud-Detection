@@ -1,0 +1,16 @@
+# Copy to terraform.tfvars (git-ignored) and adjust. Every value below is the default.
+project_id          = "credit-fraud-mlops"
+region              = "asia-southeast1"
+dvc_bucket_location = "US-CENTRAL1"
+github_repo         = "HongSon507/CreditFraud-Detection"
+
+dvc_bucket_name    = "credit-fraud-mlops-dvc"
+models_bucket_name = "credit-fraud-mlops-models"
+gar_repository     = "credit-fraud"
+cloud_run_service  = "credit-fraud-api"
+
+deployer_sa_id = "github-dvc"
+runtime_sa_id  = "fraud-api"
+
+wif_pool_id     = "github"
+wif_provider_id = "github-provider"

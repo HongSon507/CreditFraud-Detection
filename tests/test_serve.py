@@ -96,6 +96,60 @@ def test_batch_size_limits(client: TestClient, raw_rows: list[dict]):
     assert client.post("/predict/batch", json=too_many).status_code == 422
 
 
+def test_metrics_endpoint_exposes_prediction_metrics(client: TestClient, raw_rows: list[dict]):
+    client.post("/predict", json=raw_rows[0])
+
+    response = client.get("/metrics")
+
+    assert response.status_code == 200
+    body = response.text
+    assert 'fraud_api_http_requests_total{method="POST",route="/predict",status="200"}' in body
+    assert "fraud_api_http_request_duration_seconds_bucket" in body
+    assert "fraud_api_predictions_total" in body
+    assert "fraud_api_fraud_probability_bucket" in body
+    assert "fraud_api_model_loaded 1.0" in body
+    assert 'fraud_api_model_info{created_at=' in body
+    assert "/metrics" not in client.get("/openapi.json").text
+
+
+def test_prediction_log_written_when_env_set(
+    client: TestClient, raw_rows: list[dict], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    log = tmp_path / "logs" / "predictions.jsonl"
+    monkeypatch.setenv("PREDICTION_LOG_PATH", str(log))
+
+    client.post("/predict", json=raw_rows[0])
+    client.post("/predict/batch", json={"transactions": raw_rows[:3]})
+
+    lines = [json.loads(line) for line in log.read_text().splitlines()]
+    assert len(lines) == 4
+    assert {"ts", "fraud_probability", "is_fraud", "V1", "Amount"} <= set(lines[0])
+    assert lines[0]["Amount"] == raw_rows[0]["Amount"]
+
+
+def test_prediction_log_not_written_when_env_unset(
+    client: TestClient, raw_rows: list[dict], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.delenv("PREDICTION_LOG_PATH", raising=False)
+    workdir = tmp_path / "cwd"
+    workdir.mkdir()
+    monkeypatch.chdir(workdir)
+
+    assert client.post("/predict", json=raw_rows[0]).status_code == 200
+
+    assert list(workdir.iterdir()) == []
+
+
+def test_unwritable_prediction_log_does_not_break_request(
+    client: TestClient, raw_rows: list[dict], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    blocker = tmp_path / "file"
+    blocker.write_text("x")
+    monkeypatch.setenv("PREDICTION_LOG_PATH", str(blocker / "predictions.jsonl"))
+
+    assert client.post("/predict", json=raw_rows[0]).status_code == 200
+
+
 def test_returns_503_when_model_missing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, raw_rows):
     monkeypatch.setenv("MODEL_DIR", str(tmp_path / "empty"))
     with TestClient(app) as c:
