@@ -39,6 +39,8 @@ CreditFraud-Detection/
 
 *(Full valid and test results are written to `models/metrics.json` after training.)*
 
+![Learning curves: train vs test](reports/figures/learning_curves.png)
+
 ## Getting Started
 
 ### 1. Get the data

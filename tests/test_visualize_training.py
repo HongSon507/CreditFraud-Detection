@@ -42,10 +42,10 @@ def processed_dir(tmp_path: Path) -> Path:
     return data_dir
 
 
-def _curves(train_loss: list[float], valid_loss: list[float]) -> dict:
+def _curves(train_loss: list[float], test_loss: list[float]) -> dict:
     return {
         "train": {LOSS_KEY: train_loss, METRIC_KEY: [0.9] * len(train_loss)},
-        "valid": {LOSS_KEY: valid_loss, METRIC_KEY: [0.9] * len(valid_loss)},
+        "test": {LOSS_KEY: test_loss, METRIC_KEY: [0.9] * len(test_loss)},
     }
 
 
@@ -63,25 +63,33 @@ def test_run_visualization_writes_figure_and_summary(processed_dir: Path, tmp_pa
     assert summary["overfit_reports"]["logistic_regression_sgd"]["total_epochs"] == 3
 
 
-def test_lightgbm_curves_have_train_and_valid(processed_dir: Path, tmp_path: Path):
+def test_lightgbm_curves_have_train_and_test(processed_dir: Path, tmp_path: Path):
     models_dir = tmp_path / "models"
     run_training(processed_dir, models_dir)
+    train = pd.read_csv(processed_dir / "train.csv")
+    test = pd.read_csv(processed_dir / "test.csv")
 
-    curves = load_lightgbm_curves(models_dir / "lightgbm.pkl")
+    curves = load_lightgbm_curves(
+        models_dir / "lightgbm.pkl",
+        train[FEATURES],
+        train[TARGET],
+        test[FEATURES],
+        test[TARGET],
+    )
 
-    assert len(curves["train"][LOSS_KEY]) == len(curves["valid"][LOSS_KEY]) > 0
+    assert len(curves["train"][LOSS_KEY]) == len(curves["test"][LOSS_KEY]) > 0
 
 
 def test_sgd_curves_length_matches_epochs(processed_dir: Path):
     train = pd.read_csv(processed_dir / "train.csv")
-    valid = pd.read_csv(processed_dir / "valid.csv")
+    test = pd.read_csv(processed_dir / "test.csv")
 
     curves = train_logistic_sgd_curves(
-        train[FEATURES], train[TARGET], valid[FEATURES], valid[TARGET], epochs=4
+        train[FEATURES], train[TARGET], test[FEATURES], test[TARGET], epochs=4
     )
 
     assert len(curves["train"][LOSS_KEY]) == 4
-    assert len(curves["valid"][METRIC_KEY]) == 4
+    assert len(curves["test"][METRIC_KEY]) == 4
 
 
 def test_diagnose_detects_rising_valid_loss():
@@ -109,7 +117,7 @@ def test_diagnose_flags_large_gap():
     report = diagnose_overfitting(_curves([0.3, 0.1, 0.05], [0.4, 0.3, 0.25]))
 
     assert not report.is_overfitting
-    assert "Large train/valid gap" in report.verdict
+    assert "Large train/test gap" in report.verdict
 
 
 def test_confusion_matrices_match_metrics(processed_dir: Path, tmp_path: Path):
@@ -123,9 +131,16 @@ def test_confusion_matrices_match_metrics(processed_dir: Path, tmp_path: Path):
     assert matrices["lightgbm"].sum() == 100
 
 
-def test_missing_model_raises(tmp_path: Path):
+def test_missing_model_raises(processed_dir: Path, tmp_path: Path):
+    train = pd.read_csv(processed_dir / "train.csv")
     with pytest.raises(FileNotFoundError):
-        load_lightgbm_curves(tmp_path / "lightgbm.pkl")
+        load_lightgbm_curves(
+            tmp_path / "lightgbm.pkl",
+            train[FEATURES],
+            train[TARGET],
+            train[FEATURES],
+            train[TARGET],
+        )
 
 
 def test_invalid_epochs_raises(processed_dir: Path):

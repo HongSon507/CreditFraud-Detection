@@ -1,10 +1,10 @@
-"""Visualize learning curves (loss + PR-AUC per epoch) to check overfitting.
+"""Visualize learning curves (loss + PR-AUC per epoch) on train vs test.
 
-- LightGBM: per-boosting-round curves recorded during training
-  (``evals_result_`` of models/lightgbm.pkl, produced by ``python -m src.train``).
+- LightGBM: staged per-boosting-round curves computed from the fitted booster
+  in ``models/lightgbm.pkl`` (produced by ``python -m src.train``).
 - Logistic Regression: the saved baseline is solved with lbfgs and has no
   epochs, so an equivalent logistic model (SGD, log-loss) is trained here epoch
-  by epoch on the same data to get comparable curves.
+  by epoch on the same train split and evaluated on train and test.
 
 Usage (from the repo root):
     python -m tests.visualize_training
@@ -41,15 +41,14 @@ DEFAULT_EPOCHS = 20
 SGD_ALPHA = 1e-4
 LOSS_KEY = "binary_logloss"
 METRIC_KEY = "average_precision"
-# Valid loss rising more than this fraction above its minimum => overfitting.
+# Test loss rising more than this fraction above its minimum => overfitting.
 OVERFIT_RISE_TOLERANCE = 0.05
-# Valid loss exceeding train loss by more than this fraction AND by more than
-# MIN_ABS_GAP => large gap. The absolute floor avoids false alarms when both
-# losses are tiny (e.g. 0.0016 vs 0.0004 is 4x but practically identical).
+# Test loss exceeding train loss by more than this fraction AND by more than
+# MIN_ABS_GAP => large gap.
 GAP_TOLERANCE = 0.10
 MIN_ABS_GAP = 0.01
 
-Curves = dict[str, dict[str, list[float]]]  # {"train"|"valid": {metric: values}}
+Curves = dict[str, dict[str, list[float]]]  # {"train"|"test": {metric: values}}
 
 
 @dataclass(frozen=True)
@@ -57,36 +56,63 @@ class OverfitReport:
     best_epoch: int
     total_epochs: int
     final_train_loss: float
-    final_valid_loss: float
-    best_valid_loss: float
+    final_test_loss: float
+    best_test_loss: float
     generalization_gap: float
-    valid_loss_rise: float
+    test_loss_rise: float
     is_overfitting: bool
     verdict: str
+
+
+def _binary_logloss_np(y_true: np.ndarray, proba: np.ndarray) -> float:
+    p = np.clip(proba, 1e-15, 1.0 - 1e-15)
+    return float(-np.mean(y_true * np.log(p) + (1.0 - y_true) * np.log(1.0 - p)))
 
 
 # --------------------------------------------------------------------------- #
 # Curve collection
 # --------------------------------------------------------------------------- #
-def load_lightgbm_curves(model_path: Path) -> Curves:
-    """Read train/valid curves stored on the fitted LGBMClassifier."""
+def load_lightgbm_curves(
+    model_path: Path,
+    X_train: pd.DataFrame,
+    y_train: pd.Series,
+    X_test: pd.DataFrame,
+    y_test: pd.Series,
+) -> Curves:
+    """Compute per-iteration train and test curves from the fitted LGBMClassifier."""
     if not model_path.exists():
         raise FileNotFoundError(
             f"{model_path} not found. Train first: python -m src.train"
         )
     with model_path.open("rb") as f:
         model = pickle.load(f)  # trusted artifact produced by src.train
-    history = getattr(model, "evals_result_", None) or {}
-    missing = [s for s in ("train", "valid") if LOSS_KEY not in history.get(s, {})]
-    if missing:
-        raise ValueError(
-            f"Model is missing training history for {missing}. "
-            "Retrain with the latest version of src.train."
-        )
-    return {
-        split: {key: list(map(float, values)) for key, values in history[split].items()}
-        for split in ("train", "valid")
+    booster = getattr(model, "booster_", None)
+    if booster is None or booster.num_trees() < 1:
+        raise ValueError(f"Model in {model_path} has no fitted LightGBM booster trees.")
+
+    x_tr = X_train.to_numpy(dtype=np.float32)
+    y_tr = y_train.to_numpy(dtype=int)
+    x_te = X_test.to_numpy(dtype=np.float32)
+    y_te = y_test.to_numpy(dtype=int)
+
+    z_tr = np.zeros(len(y_tr), dtype=np.float64)
+    z_te = np.zeros(len(y_te), dtype=np.float64)
+    curves: Curves = {
+        "train": {LOSS_KEY: []},
+        "test": {LOSS_KEY: [], METRIC_KEY: []},
     }
+
+    for i in range(booster.num_trees()):
+        z_tr += booster.predict(x_tr, start_iteration=i, num_iteration=1, raw_score=True)
+        z_te += booster.predict(x_te, start_iteration=i, num_iteration=1, raw_score=True)
+        p_tr = 1.0 / (1.0 + np.exp(-np.clip(z_tr, -500.0, 500.0)))
+        p_te = 1.0 / (1.0 + np.exp(-np.clip(z_te, -500.0, 500.0)))
+
+        curves["train"][LOSS_KEY].append(_binary_logloss_np(y_tr, p_tr))
+        curves["test"][LOSS_KEY].append(_binary_logloss_np(y_te, p_te))
+        curves["test"][METRIC_KEY].append(float(average_precision_score(y_te, p_te)))
+
+    return curves
 
 
 def _score(model: SGDClassifier, X: pd.DataFrame, y: pd.Series) -> dict[str, float]:
@@ -100,12 +126,12 @@ def _score(model: SGDClassifier, X: pd.DataFrame, y: pd.Series) -> dict[str, flo
 def train_logistic_sgd_curves(
     X_train: pd.DataFrame,
     y_train: pd.Series,
-    X_valid: pd.DataFrame,
-    y_valid: pd.Series,
+    X_test: pd.DataFrame,
+    y_test: pd.Series,
     epochs: int = DEFAULT_EPOCHS,
     seed: int = DEFAULT_SEED,
 ) -> Curves:
-    """Train a logistic model with SGD and record loss/PR-AUC after every epoch."""
+    """Train a logistic model with SGD and record train/test loss & PR-AUC per epoch."""
     if epochs < 1:
         raise ValueError(f"epochs must be >= 1, got {epochs}")
     rng = np.random.default_rng(seed)
@@ -116,11 +142,11 @@ def train_logistic_sgd_curves(
         order = rng.permutation(len(y_train))
         model.partial_fit(X_train.iloc[order], y_train.iloc[order], classes=classes)
         epoch_scores.append(
-            {"train": _score(model, X_train, y_train), "valid": _score(model, X_valid, y_valid)}
+            {"train": _score(model, X_train, y_train), "test": _score(model, X_test, y_test)}
         )
     return {
         split: {key: [s[split][key] for s in epoch_scores] for key in (LOSS_KEY, METRIC_KEY)}
-        for split in ("train", "valid")
+        for split in ("train", "test")
     }
 
 
@@ -128,38 +154,38 @@ def train_logistic_sgd_curves(
 # Diagnosis
 # --------------------------------------------------------------------------- #
 def diagnose_overfitting(curves: Curves) -> OverfitReport:
-    """Compare train and valid loss to decide whether the model overfits."""
+    """Compare train and test loss to decide whether the model overfits."""
     train_loss = np.asarray(curves["train"][LOSS_KEY])
-    valid_loss = np.asarray(curves["valid"][LOSS_KEY])
-    if len(train_loss) == 0 or len(train_loss) != len(valid_loss):
-        raise ValueError("Train and valid curves must be non-empty and of equal length")
+    test_loss = np.asarray(curves["test"][LOSS_KEY])
+    if len(train_loss) == 0 or len(train_loss) != len(test_loss):
+        raise ValueError("Train and test curves must be non-empty and of equal length")
 
-    best_idx = int(np.argmin(valid_loss))
-    best_valid = float(valid_loss[best_idx])
-    final_train, final_valid = float(train_loss[-1]), float(valid_loss[-1])
+    best_idx = int(np.argmin(test_loss))
+    best_test = float(test_loss[best_idx])
+    final_train, final_test = float(train_loss[-1]), float(test_loss[-1])
     eps = 1e-12
-    rise = (final_valid - best_valid) / max(best_valid, eps)
-    gap = (final_valid - final_train) / max(final_train, eps)
+    rise = (final_test - best_test) / max(best_test, eps)
+    gap = (final_test - final_train) / max(final_train, eps)
 
     keeps_rising = rise > OVERFIT_RISE_TOLERANCE
-    large_gap = gap > GAP_TOLERANCE and (final_valid - final_train) > MIN_ABS_GAP
+    large_gap = gap > GAP_TOLERANCE and (final_test - final_train) > MIN_ABS_GAP
     if keeps_rising and large_gap:
-        verdict = "Overfitting: valid loss rises after the best epoch and diverges from train loss."
+        verdict = "Overfitting: test loss rises after the best epoch and diverges from train loss."
     elif keeps_rising:
-        verdict = "Signs of overfitting: valid loss rises after the best epoch."
+        verdict = "Signs of overfitting: test loss rises after the best epoch."
     elif large_gap:
-        verdict = "Large train/valid gap, needs further monitoring."
+        verdict = "Large train/test gap, needs further monitoring."
     else:
-        verdict = "No overfitting: train and valid loss track closely."
+        verdict = "No overfitting: train and test loss track closely."
 
     return OverfitReport(
         best_epoch=best_idx + 1,
-        total_epochs=len(valid_loss),
+        total_epochs=len(test_loss),
         final_train_loss=final_train,
-        final_valid_loss=final_valid,
-        best_valid_loss=best_valid,
+        final_test_loss=final_test,
+        best_test_loss=best_test,
         generalization_gap=float(gap),
-        valid_loss_rise=float(rise),
+        test_loss_rise=float(rise),
         is_overfitting=keeps_rising,
         verdict=verdict,
     )
@@ -168,10 +194,20 @@ def diagnose_overfitting(curves: Curves) -> OverfitReport:
 # --------------------------------------------------------------------------- #
 # Plotting
 # --------------------------------------------------------------------------- #
-def _plot_panel(ax: plt.Axes, curves: Curves, key: str, best_epoch: int, title: str) -> None:
-    for split, style in (("train", "-"), ("valid", "--")):
+def _plot_panel(
+    ax: plt.Axes,
+    curves: Curves,
+    key: str,
+    best_epoch: int,
+    title: str,
+    splits: tuple[tuple[str, str, str], ...] = (
+        ("train", "-", "tab:blue"),
+        ("test", "--", "tab:orange"),
+    ),
+) -> None:
+    for split, style, color in splits:
         values = curves[split][key]
-        ax.plot(range(1, len(values) + 1), values, style, label=split)
+        ax.plot(range(1, len(values) + 1), values, style, color=color, label=split)
     ax.axvline(best_epoch, color="grey", linestyle=":", label=f"best epoch = {best_epoch}")
     ax.set_title(title)
     ax.set_xlabel("epoch / boosting round")
@@ -184,7 +220,7 @@ def plot_learning_curves(
     reports: dict[str, OverfitReport],
     output_path: Path,
 ) -> Path:
-    """One row per model: loss on the left, PR-AUC on the right."""
+    """One row per model: train/test loss on the left, test PR-AUC on the right."""
     fig, axes = plt.subplots(
         len(all_curves), 2, figsize=(12, 4 * len(all_curves)), squeeze=False
     )
@@ -192,11 +228,15 @@ def plot_learning_curves(
         report = reports[name]
         _plot_panel(axes[row][0], curves, LOSS_KEY, report.best_epoch, f"{name}: log loss")
         axes[row][0].set_yscale("log")  # keeps the small late-epoch gap visible
-        _plot_panel(axes[row][1], curves, METRIC_KEY, report.best_epoch, f"{name}: PR-AUC")
-        axes[row][0].text(
-            0.02, -0.28, report.verdict, transform=axes[row][0].transAxes, fontsize=9
+        _plot_panel(
+            axes[row][1],
+            curves,
+            METRIC_KEY,
+            report.best_epoch,
+            f"{name}: test PR-AUC",
+            splits=(("test", "-", "tab:orange"),),
         )
-    fig.suptitle("Learning curves: train vs valid")
+    fig.suptitle("Learning curves: train vs test")
     fig.tight_layout()
     output_path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(output_path, dpi=120, bbox_inches="tight")
@@ -258,13 +298,15 @@ def run_visualization(
 ) -> dict[str, Any]:
     splits, _ = load_all_splits(processed_dir)
     X_train, y_train = splits["train"]
-    X_valid, y_valid = splits["valid"]
+    X_test, y_test = splits["test"]
 
-    logger.info("Reading LightGBM curves from %s", models_dir / "lightgbm.pkl")
-    lightgbm_curves = load_lightgbm_curves(models_dir / "lightgbm.pkl")
-    logger.info("Training Logistic (SGD) for %d epochs to collect curves...", epochs)
+    logger.info("Computing LightGBM train/test curves from %s", models_dir / "lightgbm.pkl")
+    lightgbm_curves = load_lightgbm_curves(
+        models_dir / "lightgbm.pkl", X_train, y_train, X_test, y_test
+    )
+    logger.info("Training Logistic (SGD) for %d epochs to collect train/test curves...", epochs)
     logistic_curves = train_logistic_sgd_curves(
-        X_train, y_train, X_valid, y_valid, epochs, seed
+        X_train, y_train, X_test, y_test, epochs, seed
     )
 
     all_curves = {"logistic_regression_sgd": logistic_curves, "lightgbm": lightgbm_curves}
@@ -287,7 +329,7 @@ def run_visualization(
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Plot learning curves to check for overfitting.")
+    parser = argparse.ArgumentParser(description="Plot train vs test learning curves.")
     parser.add_argument("--processed-dir", type=Path, default=DEFAULT_PROCESSED_DIR)
     parser.add_argument("--models-dir", type=Path, default=DEFAULT_MODELS_DIR)
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT,
@@ -306,9 +348,9 @@ def main() -> None:
     )
     for name, report in result["overfit_reports"].items():
         logger.info(
-            "%s: best epoch %d/%d, train loss %.4f, valid loss %.4f. %s",
+            "%s: best epoch %d/%d, train loss %.4f, test loss %.4f. %s",
             name, report["best_epoch"], report["total_epochs"],
-            report["final_train_loss"], report["final_valid_loss"], report["verdict"],
+            report["final_train_loss"], report["final_test_loss"], report["verdict"],
         )
     logger.info("Saved figure: %s", result["figure"])
     logger.info("Saved confusion matrices: %s", result["confusion_matrix_figure"])
