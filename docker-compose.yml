@@ -1,6 +1,6 @@
-# Local stack: MLflow tracking server + serving API (+ on-demand training job).
+# Local stack: MLflow tracking server + serving API + web frontend (+ on-demand training job).
 #
-#   docker compose up -d                  # start mlflow (5000) and api (8000)
+#   docker compose up -d                  # start mlflow (5000), api (8000) and fe (3001)
 #   docker compose run --rm train         # train and log to the shared MLflow server
 #   docker compose run --rm train python -m src.preprocess
 #   docker compose restart api            # reload models/ after retraining
@@ -47,6 +47,19 @@ services:
     volumes:
       - ./models:/app/models:ro
       - ./logs:/app/logs  # on Linux the directory must be writable by UID 1000
+    restart: unless-stopped
+
+  fe:
+    # Next.js web frontend; its server-side proxy forwards /api/* to the API service.
+    build:
+      context: ./fe
+    image: credit-fraud:fe
+    ports:
+      - "3001:3000"  # Grafana already uses host port 3000
+    environment:
+      API_URL: http://api:8000
+    depends_on:
+      - api
     restart: unless-stopped
 
   prometheus:

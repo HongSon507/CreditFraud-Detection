@@ -2,6 +2,16 @@
 
 A credit card fraud detection system built as an end-to-end **MLOps** project: data preprocessing, model training, experiment tracking, packaging and serving.
 
+## Live Demo (Google Cloud Run)
+
+The serving API (`FastAPI` + `ONNX Runtime`, backed by a GCS-mounted model volume) is deployed live on **Google Cloud Run**:
+
+- **Interactive Swagger UI (Test in Browser):** [https://credit-fraud-api-iydxdp5w2a-as.a.run.app/docs](https://credit-fraud-api-iydxdp5w2a-as.a.run.app/docs)
+- **Health Check:** [https://credit-fraud-api-iydxdp5w2a-as.a.run.app/health](https://credit-fraud-api-iydxdp5w2a-as.a.run.app/health)
+- **Model Metadata & Test Metrics:** [https://credit-fraud-api-iydxdp5w2a-as.a.run.app/model-info](https://credit-fraud-api-iydxdp5w2a-as.a.run.app/model-info)
+
+> *Note: The service runs serverless with `min-instances=0`, so the first request after an idle period may take a few seconds to cold-start.*
+
 ## Overview
 
 - **Task:** Binary classification of credit card transactions (`0`: legitimate, `1`: fraud).
@@ -19,14 +29,19 @@ A credit card fraud detection system built as an end-to-end **MLOps** project: d
 
 ```text
 CreditFraud-Detection/
-├── .github/workflows/  # CI/CD pipeline (tests, Docker build, Cloud Run deploy)
-├── data/               # Raw & processed data (not committed to Git)
+├── .github/workflows/  # CI/CD (cicd.yml) and Continuous Training (retrain.yml)
+├── data/               # Raw & processed data (tracked by DVC on GCS, not Git)
+├── fe/                 # Next.js web frontend (dashboard, single and CSV batch prediction)
+├── infra/              # Terraform IaC for GCP (Artifact Registry, GCS, IAM, WIF)
 ├── models/             # Trained models (.pkl, fraud_pipeline.onnx) and metrics.json
-├── src/                # preprocess.py, train.py, tracking.py, serve.py
-├── tests/              # Unit tests
+├── monitoring/         # Prometheus & Grafana configuration and dashboards
+├── reports/figures/    # Learning curves and confusion matrix plots
+├── src/                # preprocess.py, train.py, tracking.py, gate.py, serve.py, monitor.py
+├── tests/              # Unit & integration tests
 ├── Dockerfile          # Multi-stage: serve (ONNX, default) and train targets
+├── docker-compose.yml  # Local stack (MLflow, API, frontend, Prometheus, Grafana, train)
 ├── dvc.yaml            # Reproducible pipeline: preprocess -> train
-├── params.yaml         # Preprocessing and training hyper-parameters
+├── params.yaml         # Preprocessing, training, gate and monitoring parameters
 └── pyproject.toml      # Dependency groups (serve by default, [train], [dev])
 ```
 
@@ -108,6 +123,7 @@ The train container does not share the host `mlflow.db`, because the artifact pa
 | :--- | :--- | :--- | :--- |
 | `mlflow` | `ghcr.io/mlflow/mlflow` | 5000 | Tracking server and artifact store (named volume `mlflow-data`) |
 | `api` | `credit-fraud:serve` | 8000 | FastAPI + ONNX Runtime, reads `./models` read-only |
+| `fe` | `credit-fraud:fe` | 3001 | Next.js web frontend, proxies `/api/*` to `api:8000` (see [Web Frontend](#web-frontend-nextjs)) |
 | `prometheus` | `prom/prometheus` | 9090 | Scrapes `api:8000/metrics` every 15s (named volume `prometheus-data`) |
 | `grafana` | `grafana/grafana` | 3000 | Provisioned "Fraud API Monitoring" dashboard (named volume `grafana-data`) |
 | `train` | `credit-fraud:train` | - | One-off training job (profile `train`, not started by `up`), logs to the `mlflow` service |
@@ -163,13 +179,48 @@ uvicorn src.serve:app --host 0.0.0.0 --port 8000   # docs: http://localhost:8000
 | POST | `/predict` | Score a single transaction |
 | POST | `/predict/batch` | Score up to 1000 transactions per request |
 
+Example `/predict` request against the deployed Cloud Run API (you can also paste this JSON payload directly into `POST /predict` -> **Try it out** at [/docs](https://credit-fraud-api-iydxdp5w2a-as.a.run.app/docs)):
+
+```bash
+curl -X POST "https://credit-fraud-api-iydxdp5w2a-as.a.run.app/predict" \
+  -H "Content-Type: application/json" \
+  -d '{"V1":0.2631,"V2":0.0255,"V3":-0.1573,"V4":0.0962,"V5":-0.1146,"V6":-0.5677,"V7":-0.0917,"V8":-0.0997,"V9":-0.198,"V10":-0.3763,"V11":0.5736,"V12":-0.4885,"V13":-0.2122,"V14":-0.6018,"V15":1.0763,"V16":-0.6181,"V17":-0.4885,"V18":-0.738,"V19":-0.4056,"V20":0.1461,"V21":0.0946,"V22":-0.1524,"V23":-0.0844,"V24":0.8796,"V25":0.7378,"V26":0.6258,"V27":0.4316,"V28":0.5068,"Amount":7045.76}'
+```
+
 Example `/predict` response:
 
 ```json
-{ "fraud_probability": 0.0013, "is_fraud": false, "threshold": 0.5 }
+{
+  "fraud_probability": 0.9999446868896484,
+  "is_fraud": true,
+  "threshold": 0.6706289246072397
+}
 ```
 
 Wrong types, missing or extra fields, `NaN`/`inf` values or a negative `Amount` are rejected with `422`. If no model is available, the API still starts and returns `503` on prediction endpoints. Set the model directory with the `MODEL_DIR` environment variable.
+
+## Web Frontend (Next.js)
+
+`fe/` is a Next.js 16 app (TypeScript, Tailwind, shadcn/ui) with a dashboard and a Predict page (single transaction form and CSV batch upload). The browser only talks to the Next.js server; a server-side proxy (`fe/src/app/api/[...path]/route.ts`) forwards an allowlist of endpoints (`GET /health`, `GET /model-info`, `POST /predict`, `POST /predict/batch`) to the FastAPI service, so the API needs no CORS configuration.
+
+Requirements: **Node 24** and a running API (`uvicorn src.serve:app --port 8000` or `docker compose up -d api`).
+
+```powershell
+cd fe
+npm ci
+copy .env.example .env.local   # API_URL=http://localhost:8000
+npm run dev                    # http://localhost:3000
+```
+
+- Grafana also uses port 3000 in the Docker Compose stack. If it is running, start the frontend on another port: `npm run dev -- -p 3001`.
+- `API_URL` is read by the server at runtime. To use the deployed Cloud Run API, set `API_URL=https://credit-fraud-api-iydxdp5w2a-as.a.run.app` in `.env.local`.
+- Checks: `npm run lint`, `npm test` (vitest), `npm run build`.
+
+**Sample data (optional).** The "Load sample legit/fraud" buttons and the "Download sample CSV" link read `fe/public/samples.json` and `fe/public/samples.csv`. They hold raw (unscaled) rows from the test split (`V1`..`V28`, `Amount`; the CSV also has `Class`; the JSON has `legit` and `fraud` arrays). Both files are derived from the raw dataset, so they are git-ignored (`fe/public/samples.*`) and must never be committed. Without them the sample buttons are disabled and the rest of the app works normally.
+
+**Docker Compose.** `docker compose up -d --build api fe` serves the frontend at <http://localhost:3001> (host port 3001 because Grafana owns 3000) with `API_URL=http://api:8000`. If the image is built with `fe/public/samples.*` present, those files are baked into it, so do not push that image to a public registry.
+
+**Privacy.** Prediction history is kept only in the browser (`localStorage`, key `cfd.history.v1`, at most 5000 records). It stores the amount, probability, label and time, never the `V1`..`V28` features, and is never sent anywhere. The "Clear history" button on the dashboard removes it.
 
 ## Monitoring
 

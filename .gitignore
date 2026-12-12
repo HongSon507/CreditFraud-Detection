@@ -7,6 +7,9 @@ __pycache__/
 /data/*
 !/data/*.dvc
 
+# Frontend sample transactions (derived from raw data; never commit)
+fe/public/samples.*
+
 
 models/
 

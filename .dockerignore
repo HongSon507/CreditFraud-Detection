@@ -6,6 +6,9 @@ __pycache__/
 .pytest_cache/
 .ruff_cache/
 
+# The frontend has its own image (fe/Dockerfile); keep node_modules/.next out of the API image
+fe/
+
 # Keep data & model artifacts out of the Docker build context
 data/
 models/
